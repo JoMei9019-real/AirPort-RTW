@@ -51,7 +51,7 @@ struct Wiphy{ieee80211_supported_band*bands[2]{};};
 struct ieee80211_bss_conf{bool assoc=true;unsigned aid=7;};
 struct Vif{ieee80211_bss_conf bss_conf;struct{bool assoc=true;unsigned aid=7;}cfg;};
 struct ieee80211_tx_info{unsigned flags=0;struct{Vif*vif=nullptr;}control;};
-struct sk_buff{uint8_t data[256];unsigned len=0;ieee80211_tx_info info;};
+struct sk_buff{uint32_t awdl_session=0;uint8_t data[256];unsigned len=0;ieee80211_tx_info info;};
 struct ieee80211_tx_control{void*sta;};
 struct Hw;struct RTW88IEEE80211;
 void radioTx(Hw*,ieee80211_tx_control*,sk_buff*);
@@ -89,7 +89,7 @@ struct RTW88IEEE80211{
  void clearKeys(){assert(!worker);if(_state!=0)assert(txs+protectedTxs==1);keys=false;_sae.authorized=false;_saeMode=false;++clears;}
  void clearAssocRsnIE(){}
  void releaseSta(){assert(!keys&&!worker);if(_state!=0)assert(firmwareClears==1);++releases;}
- IOReturn cmdDisconnect();void doDisconnect();void restoreSTAChannelAfterAWDL();bool txMgmtFrame(const uint8_t*,uint32_t);
+ IOReturn cmdDisconnect();void doDisconnect();void restoreSTAChannelAfterAWDL();bool txMgmtFrame(const uint8_t*,uint32_t,uint32_t=0);
 };
 RTW88IEEE80211*active;
 void rtw88_restore_connected_hw_timeslice(Hw*,Vif*,const uint8_t*){assert(active->_associatedVisible&&active->keys);}

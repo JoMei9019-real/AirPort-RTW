@@ -1408,6 +1408,34 @@ bool rtw88_hw_scan_supported(struct ieee80211_hw *hw)
     return rtw_fw_feature_check(&rtwdev->fw, FW_FEATURE_SCAN_OFFLOAD);
 }
 
+/* RTL8821C port 1 (rtw_vif_port[1]). Reserve the slot with the same mutex
+ * and bitmap used by mac80211 add_interface. The station keeps port 0. */
+void rtw88_awdl_ack_port(struct ieee80211_hw *hw, bool *owned, const uint8_t *mac, const uint8_t *bssid)
+{
+    struct rtw_dev *dev = hw ? hw->priv : NULL;
+    if (!dev || dev->chip->id != RTW_CHIP_TYPE_8821C) return;
+    mutex_lock(&dev->mutex);
+    if (mac && bssid && (*owned || !test_bit(1,dev->hw_port))) {
+        set_bit(1,dev->hw_port);
+        *owned = true;
+        rtw_write8_mask(dev,0x102,0x0c,0);
+        for (unsigned i=0; i<ETH_ALEN; i++) {
+            rtw_write8(dev,0x700+i,mac[i]);
+            rtw_write8(dev,0x708+i,bssid[i]);
+        }
+        rtw_write8_mask(dev,0x102,0x0c,1);
+    } else if (!mac && *owned) {
+        rtw_write8_mask(dev,0x102,0x0c,0);
+        for (unsigned i=0; i<ETH_ALEN; i++) {
+            rtw_write8(dev,0x700+i,0);
+            rtw_write8(dev,0x708+i,0);
+        }
+        clear_bit(1,dev->hw_port);
+        *owned = false;
+    }
+    mutex_unlock(&dev->mutex);
+}
+
 /* Sample the live register under the caller's diagnostics/power guard. */
 bool rtw88_read_awdl_rx_filter(struct ieee80211_hw *hw, uint32_t *rcr, bool *permissive)
 {

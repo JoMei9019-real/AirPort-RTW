@@ -54,7 +54,11 @@ public:
     IO80211VirtualInterface *p2pInterface() const { return _p2pInterface; }
 
     bool syncEnabled() const { return _syncEnabled; }
-    bool appleSyncRequested(IO80211VirtualInterface *interface = nullptr);
+    void setLegacyEvents(bool enabled);
+    IOReturn cacheRequest(IO80211VirtualInterface *, const void *);
+    IOReturn miRequest(IO80211VirtualInterface *, const void *, bool);
+    bool legacyEvents() const { return _legacyEvents; }
+    bool reportedSyncEnabled(IO80211VirtualInterface *interface = nullptr);
     IOReturn setSyncEnabled(IO80211VirtualInterface *interface, bool enabled);
     void noteAppleControl(uint32_t bit);
     uint32_t appleControlMask() const { return _appleControlMask; }
@@ -202,6 +206,21 @@ private:
     uint32_t _localAirDropServiceCaptures = 0, _nativeServiceResponseTx = 0;
     uint64_t _lastRejectReportUS = 0, _lastActionRxUS = 0, _lastValidPeerUS = 0;
     IOReturn _lastChannelResult = kIOReturnNotReady;
+    void endEventSession(bool notify);
+    void publishWindow(bool ready, const RTW88AWDL::Window &window, uint64_t now);
+    void deliverCompletions();
+    bool sendMI(const RTW88AWDL::Action &action, const RTW88AWDL::Window &window, uint64_t now, bool periodic);
+    bool _legacyEvents = false, _windowOpen = false, _postedValid = false;
+    uint8_t _postedChannel = 0;
+    uint16_t _postedAW = 0;
+    uint32_t _session = 1, _starts = 0, _ends = 0, _cacheEvents = 0, _umiAck = 0, _umiFail = 0;
+    struct CacheReply { uint8_t op, mac[6]; };
+    CacheReply _replies[8] = {};
+    uint8_t _replyHead = 0, _replyCount = 0, _cached[8][6] = {};
+    struct MI { uint16_t length; uint8_t mac[6], bytes[1200]; uint64_t queuedUS; };
+    uint16_t _syncTLVLength = 0;
+    uint8_t _syncTLVs[1200] = {};
+    MI _autoMI = {}, _queuedMI[4] = {};
     struct Peer {
         uint8_t mac[6] = {};
         uint64_t seenUS = 0;

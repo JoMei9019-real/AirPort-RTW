@@ -3,6 +3,7 @@
  * Native IO80211 controller for the RTL8822BE port.
  */
 #include "AirPortRTW.hpp"
+#include "RTW88LegacyFamily.hpp"
 #include "AirPortRTWInterface.hpp"
 #include "RTW88AssocWire.hpp"
 #include "RTW88IOCTLGuard.hpp"
@@ -171,13 +172,13 @@ IOWorkLoop *AirPortRTW::getWorkLoop() const
 bool AirPortRTW::start(IOService *provider)
 {
     setProperty("PM_DEFERRED_RX_FIX", "1.0.2-beta.1");
-    setProperty("AWDL_BETA_BUILD", "2.0.0-beta.26");
+    setProperty("AWDL_BETA_BUILD", "2.0.0-beta.27");
     setProperty("STA_R10_TXQ_GATE", kOSBooleanTrue);
     setProperty("STA_R11_TXQ_STALL_GATE", kOSBooleanTrue);
     setProperty("STA_V19_DARWIN_ENOTSUP_FIX", kOSBooleanTrue);
     setProperty("STA_V20_POWERSAVE_PREFLIGHT_FIX", kOSBooleanTrue);
     IOLog("AirPortRTW: start\n");
-    setProperty("DriverBuild", "2.0.0-beta.26");
+    setProperty("DriverBuild", "2.0.0-beta.27");
     setProperty("RX_DEFER_MODE", "controller-workloop");
     _pciDev = OSDynamicCast(IOPCIDevice, provider);
     if (!_pciDev) {
@@ -308,6 +309,7 @@ bool AirPortRTW::start(IOService *provider)
     _awdlManager = new RTW88AWDLManager;
     if (!_awdlManager || !_awdlManager->init(_ieee80211, _workLoop, this, &AirPortRTW::awdlTimerFired))
         return failStart(provider, "failed to initialize AWDL/P2P manager");
+    _awdlManager->setLegacyEvents(_airBridgeNativeRequested && rtw88SupportedLegacyFamily());
     IOLog("AirPortRTW: AWDL/P2P manager initialized (partial support)\n");
 
     /* The reference Ventura IO80211 driver publishes and selects the medium before
@@ -369,7 +371,7 @@ bool AirPortRTW::start(IOService *provider)
     if(_btmTimer && _workLoop->addEventSource(_btmTimer)!=kIOReturnSuccess) {
         _btmTimer->release();_btmTimer=nullptr;
     }
-    IOLog("AirPortRTW: 2.0.0-beta.26 WPA3-Personal\n");
+    IOLog("AirPortRTW: 2.0.0-beta.27 WPA3-Personal\n");
     IOLog("AirPortRTW: device started successfully\n");
     return true;
 }
@@ -609,6 +611,8 @@ IOReturn AirPortRTW::setProperties(OSObject *properties)
             if (ret == kIOReturnSuccess) {
                 auto *requested = static_cast<OSString *>(arg);
                 self->_airBridgeNativeRequested = !requested->isEqualTo("passive");
+                if (self->_awdlManager)
+                    self->_awdlManager->setLegacyEvents(self->_airBridgeNativeRequested && rtw88SupportedLegacyFamily());
                 self->setProperty("AirBridgeNativeRequested", self->_airBridgeNativeRequested ? kOSBooleanTrue : kOSBooleanFalse);
                 self->setProperty("AirBridgePeerAddRequested", requested->isEqualTo("peer-admission") ? kOSBooleanTrue : kOSBooleanFalse);
             }
@@ -2796,7 +2800,7 @@ __attribute__((__noinline__)) SInt32 AirPortRTW::handleNativeRequest(
         if (request_number == APPLE80211_IOC_DRIVER_VERSION) {
             char label[sizeof(d->string)] = {};
             strlcpy(label, chip, sizeof(label));
-            strlcat(label, " (AirPortRTW 2.0.0-beta.26)", sizeof(label));
+            strlcat(label, " (AirPortRTW 2.0.0-beta.27)", sizeof(label));
             d->string_len = (uint16_t)strlcpy(d->string, label, sizeof(d->string));
         } else {
             d->string_len = (uint16_t)strlcpy(d->string, chip, sizeof(d->string));
@@ -2830,7 +2834,7 @@ __attribute__((__noinline__)) SInt32 AirPortRTW::handleNativeRequest(
         auto *d = static_cast<apple80211_awdl_sync_enabled *>(data);
         bzero(d, sizeof(*d));
         d->version = APPLE80211_VERSION;
-        d->enabled = _awdlManager->appleSyncRequested() ? 1 : 0;
+        d->enabled = _awdlManager->reportedSyncEnabled() ? 1 : 0;
         setProperty("AWDL_SYNC_GET_PRIMARY_ENABLED", (uint64_t)d->enabled, 32);
         return kIOReturnSuccess;
     }

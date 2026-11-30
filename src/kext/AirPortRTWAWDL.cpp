@@ -1,6 +1,6 @@
 /* Modified by X1REN41L on 2026-10-02 for AirPortRTW 1.0.0; see the repository NOTICE.md. */
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
- * AirPortRTW 2.0.0-beta.26 — Ventura IO80211 AWDL/P2P TX handoff.
+ * AirPortRTW 2.0.0-beta.27 — Ventura IO80211 AWDL/P2P TX handoff.
  *
  * This file deliberately implements only payload ABIs present in the pinned
  * kernel SDK. Verified Ventura payload ABIs are handled explicitly. Unknown AWDL/P2P
@@ -342,7 +342,7 @@ SInt32 AirPortRTW::enableVirtualInterface(IO80211VirtualInterface *interface)
 #if __IO80211_TARGET >= __MAC_13_0
     interface->setEnabledBySystem(true);
 #endif
-    interface->setLinkState(kIO80211NetworkLinkUp, 0);
+    interface->setLinkState(kIO80211NetworkLinkUp, role == APPLE80211_VIF_AWDL ? 1 : 0);
     interface->postMessage(APPLE80211_M_LINK_CHANGED);
     __atomic_store_n(&_awdlVifEnabledObserved, 1U, __ATOMIC_RELAXED);
     if (role == APPLE80211_VIF_AWDL && _awdlManager && _ieee80211 && _ieee80211->isPowered())
@@ -518,7 +518,7 @@ SInt32 AirPortRTW::handleAWDLVirtualRequest(UInt request_type, int request_numbe
         } else {
             bzero(d, sizeof(*d));
             d->version = APPLE80211_VERSION;
-            d->enabled = _awdlManager->appleSyncRequested(interface) ? 1 : 0;
+            d->enabled = _awdlManager->reportedSyncEnabled(interface) ? 1 : 0;
             setProperty("AWDL_SYNC_GET_VIF_ENABLED", (uint64_t)d->enabled, 32);
         }
         return kIOReturnSuccess;
@@ -624,6 +624,14 @@ SInt32 AirPortRTW::handleAWDLVirtualRequest(UInt request_type, int request_numbe
         return kIOReturnSuccess;
     }
 
+    case APPLE80211_IOC_PEER_CACHE_CONTROL:
+        if (!set || role != APPLE80211_VIF_AWDL || !_awdlManager) return kIOReturnUnsupported;
+        return _awdlManager->cacheRequest(interface, data);
+    case APPLE80211_IOC_AWDL_TXCAL_PERIOD:
+    case APPLE80211_IOC_AWDL_ELECTION_PARAMS:
+    case APPLE80211_IOC_AWDL_AWDL_ADVERTISERS:
+        // Legacy configuration notifications; the host scheduler owns timing.
+        return set && data && role == APPLE80211_VIF_AWDL ? kIOReturnSuccess : kIOReturnUnsupported;
     case APPLE80211_IOC_PEER_CACHE_MAXIMUM_SIZE: {
         if (!data) return kIOReturnBadArgument;
         auto *d = (apple80211_peer_cache_maximum_size *)data;
@@ -633,7 +641,7 @@ SInt32 AirPortRTW::handleAWDLVirtualRequest(UInt request_type, int request_numbe
         }
         bzero(d, sizeof(*d));
         d->version = APPLE80211_VERSION;
-        d->max_peers = 255;
+        d->max_peers = 8;
         return kIOReturnSuccess;
     }
 
@@ -811,10 +819,14 @@ SInt32 AirPortRTW::handleAWDLVirtualRequest(UInt request_type, int request_numbe
         return kIOReturnSuccess;
     }
 
-    case APPLE80211_IOC_AWDL_OOB_AUTO_REQUEST:
-        /* The reference IO80211 driver only consumes this as a SET. The large private OOB
-         * payload is not needed for basic AWDL transport bring-up. */
-        return set ? kIOReturnSuccess : kIOReturnUnsupported;
+    case APPLE80211_IOC_AWDL_OOB_REQUEST:
+    case APPLE80211_IOC_AWDL_OOB_AUTO_REQUEST: {
+        if (!set || role != APPLE80211_VIF_AWDL || !_awdlManager) return kIOReturnUnsupported;
+        const bool automatic = request_number == APPLE80211_IOC_AWDL_OOB_AUTO_REQUEST;
+        if (!_awdlManager->legacyEvents()) return automatic ? kIOReturnSuccess : kIOReturnUnsupported;
+        if (current_task() != kernel_task) return kIOReturnNotPrivileged;
+        return _awdlManager->miRequest(interface, data, automatic);
+    }
 
     default:
         break;

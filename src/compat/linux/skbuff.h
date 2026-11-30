@@ -26,6 +26,7 @@ struct sk_buff {
     u32       priority;       /* 802.11 TID — becomes the TX-desc qsel */
     u16       queue_mapping;  /* AC index — selects the hw TX ring (ac_to_hwq) */
     u32       ip_summed;
+    u32       awdl_session; /* nonzero only for an IO80211 unicast MI */
 
     /* Control block — 80 bytes; mac80211.h asserts TX metadata fits. */
     char      cb[80] __attribute__((aligned(8)));

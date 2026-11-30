@@ -7,7 +7,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/OSByteOrder.h>
-#include <mach/kmod.h>
+#include "RTW88LegacyFamily.hpp"
 #include <mach-o/loader.h>
 #include "AirPortRTWAirBridge.hpp"
 
@@ -25,31 +25,6 @@ extern "C" unsigned matchesMAC(OSObject *, OSObject *, uint8_t *) __asm__("__ZN1
 extern "C" OSObject *addPeer(OSObject *, const void *, __mbuf *) __asm__("__ZN22IO80211AWDLPeerManager11addAWDLPeerEPK22apple80211_act_frm_hdrP6__mbuf");
 
 namespace {
-bool supportedFamily()
-{
-    const uint8_t uuid[16] = {0x4c,0x07,0x53,0x8b,0x62,0xeb,0x3d,0x6d,
-                              0xae,0xf9,0x93,0xbc,0xdc,0xf4,0x5f,0xab};
-    for (auto *ref = kmod_info.reference_list; ref; ref = ref->next) {
-        const auto *mod = ref->info;
-        if (!mod || strcmp(mod->name, "com.apple.iokit.IO80211FamilyLegacy")) continue;
-        const auto *hdr = reinterpret_cast<const mach_header_64 *>(mod->address);
-        if (!hdr || mod->size < sizeof(*hdr) || hdr->magic != MH_MAGIC_64 ||
-            hdr->sizeofcmds > mod->size - sizeof(*hdr)) return false;
-        auto *bytes = reinterpret_cast<const uint8_t *>(hdr + 1);
-        size_t left = hdr->sizeofcmds;
-        for (unsigned i = 0; i < hdr->ncmds && left >= sizeof(load_command); ++i) {
-            const auto *cmd = reinterpret_cast<const load_command *>(bytes);
-            if (cmd->cmdsize < sizeof(*cmd) || cmd->cmdsize > left) return false;
-            if (cmd->cmd == LC_UUID)
-                return cmd->cmdsize == sizeof(uuid_command) &&
-                       !memcmp(reinterpret_cast<const uuid_command *>(bytes)->uuid, uuid, sizeof(uuid));
-            left -= cmd->cmdsize;
-            bytes += cmd->cmdsize;
-        }
-    }
-    return false;
-}
-
 template <typename T> T readField(const OSObject *object, size_t offset)
 {
     T value;
@@ -92,7 +67,7 @@ bool RTWAirBridge::start(IOService *provider)
 
 IOReturn RTWAirBridge::configure(bool enabled, bool admit)
 {
-    familyReady = enabled && supportedFamily();
+    familyReady = enabled && rtw88SupportedLegacyFamily();
     allowPeerAdd = familyReady && admit;
     setProperty("AirBridgeMode", !enabled ? "passive" : !familyReady ? "unsupported-family" :
                 allowPeerAdd ? "peer-admission" : "observe");

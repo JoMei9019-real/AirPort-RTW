@@ -565,7 +565,8 @@ bool RTW88IEEE80211::init(RTW88RxDelegate *delegate, struct pci_dev *pci)
     _pcidev = pci;
     _lock    = IOLockAlloc();
     _bssLock = IOLockAlloc();
-    if (!_lock || !_bssLock) return false;
+    _miLock = IOSimpleLockAlloc();
+    if (!_miLock || !_lock || !_bssLock) return false;
     _connectTC = thread_call_allocate((thread_call_func_t)RTW88IEEE80211::connectTCFn,
                                        (thread_call_param_t)this);
     _manualScanTC = thread_call_allocate((thread_call_func_t)RTW88IEEE80211::manualScanTCFn,
@@ -612,7 +613,8 @@ bool RTW88IEEE80211::init(RTW88PCIDevice *dev, struct pci_dev *pci)
 
     _lock    = IOLockAlloc();
     _bssLock = IOLockAlloc();
-    if (!_lock || !_bssLock) return false;
+    _miLock = IOSimpleLockAlloc();
+    if (!_miLock || !_lock || !_bssLock) return false;
 
     _connectTC = thread_call_allocate((thread_call_func_t)RTW88IEEE80211::connectTCFn,
                                        (thread_call_param_t)this);
@@ -678,6 +680,7 @@ void RTW88IEEE80211::free()
         _reorderTimer->release();
         _reorderTimer = nullptr;
     }
+    if (_miLock) { IOSimpleLockFree(_miLock); _miLock = nullptr; }
     if (_rxBaLock) { IOLockFree(_rxBaLock); _rxBaLock = nullptr; }
     if (_timer)  { if (_wl) _wl->removeEventSource(_timer); _timer->release(); _timer = nullptr; }
     if (_gate)   { if (_wl) _wl->removeEventSource(_gate); _gate->release(); _gate = nullptr; }
@@ -956,6 +959,7 @@ fail_probe:
 
 void RTW88IEEE80211::stop()
 {
+    setAWDLAckPort(false);
     IOLog("rtw88: IEEE80211 stop\n");
     rtw88_coex_maintenance_stop();
     cancelAuthentication();
@@ -1023,6 +1027,14 @@ IOReturn RTW88IEEE80211::setReceiveMulticast(bool active)
     return kIOReturnSuccess;
 }
 
+void RTW88IEEE80211::setAWDLAckPort(bool requested)
+{
+    _awdlPortRequested = requested;
+    if (!_powered || !_hw || (!requested && !_awdlPortOwned)) return;
+    const bool active = requested && _awdlReceiveMode && RTW88AWDL::unicast(_awdlAddress);
+    rtw88_awdl_ack_port(_hw,&_awdlPortOwned,active ? _awdlAddress : nullptr,RTW88AWDL::BSSID);
+}
+
 IOReturn RTW88IEEE80211::setAWDLReceiveMode(bool active)
 {
     if (!_hw || !_hw->ops || !_hw->ops->configure_filter)
@@ -1031,6 +1043,7 @@ IOReturn RTW88IEEE80211::setAWDLReceiveMode(bool active)
     if (!active && _awdlOffChannel)
         restoreSTAChannelAfterAWDL();
     _awdlReceiveMode = active;
+    if (_awdlPortRequested || _awdlPortOwned) setAWDLAckPort(_awdlPortRequested);
     if (!active) {
         _awdlChannel = 0;
         _awdlPreparedChannel = 0;
@@ -1059,7 +1072,10 @@ bool RTW88IEEE80211::copyAWDLReceiveFilter(uint32_t &rcr, bool &permissive) cons
 
 void RTW88IEEE80211::setAWDLAddress(const uint8_t *mac)
 {
-    if (mac) memcpy(_awdlAddress, mac, sizeof(_awdlAddress));
+    if (mac) {
+        memcpy(_awdlAddress, mac, sizeof(_awdlAddress));
+        if (_awdlPortRequested) setAWDLAckPort(true);
+    }
 }
 
 uint16_t RTW88IEEE80211::currentRadioChannel() const
@@ -1299,6 +1315,7 @@ void RTW88IEEE80211::powerOffGated()
         _parent->setRxQueueEnabled(false);
     }
     if (!_powered) return;
+    if (_awdlPortOwned) rtw88_awdl_ack_port(_hw,&_awdlPortOwned,nullptr,nullptr);
     if (_hw && _hw->ops && _hw->ops->stop)
         _hw->ops->stop(_hw, false);
     _powered = false;
@@ -2434,6 +2451,27 @@ void RTW88IEEE80211::reorderTimerFired(OSObject *owner, IOTimerEventSource *)
 /*  TX status                                                           */
 /* ------------------------------------------------------------------ */
 
+void RTW88IEEE80211::resetMIStatus(uint32_t session)
+{
+    auto irq = IOSimpleLockLockDisableInterrupt(_miLock);
+    _miSession = session;
+    _miHead = _miCount = 0;
+    IOSimpleLockUnlockEnableInterrupt(_miLock, irq);
+}
+
+bool RTW88IEEE80211::takeMIStatus(uint32_t session, uint8_t status[7])
+{
+    auto irq = IOSimpleLockLockDisableInterrupt(_miLock);
+    bool available = _miSession == session && _miCount;
+    if (available) {
+        memcpy(status, _miStatus[_miHead], 7);
+        _miHead = (_miHead + 1) % 16;
+        --_miCount;
+    }
+    IOSimpleLockUnlockEnableInterrupt(_miLock, irq);
+    return available;
+}
+
 void RTW88IEEE80211::txStatus(struct sk_buff *skb)
 {
     struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
@@ -2450,6 +2488,15 @@ void RTW88IEEE80211::txStatus(struct sk_buff *skb)
     }
     if (!(info->flags & IEEE80211_TX_CTL_REQ_TX_STATUS))
         return;
+    if (skb->awdl_session && skb->len >= 40) {
+        auto irq = IOSimpleLockLockDisableInterrupt(_miLock);
+        if (_miSession == skb->awdl_session && _miCount < 16) {
+            auto *status = _miStatus[(_miHead + _miCount++) % 16];
+            memcpy(status, skb->data + 4, 6);
+            status[6] = (info->flags & IEEE80211_TX_STAT_ACK) ? 0 : 1;
+        }
+        IOSimpleLockUnlockEnableInterrupt(_miLock, irq);
+    }
     observeBtmTx(skb->data,skb->len,(info->flags&IEEE80211_TX_STAT_ACK)!=0);
     if(skb->len>=32 && skb->data[0]==0xd0 && skb->data[24]==5 && skb->data[25]==1 &&
        !memcmp(skb->data+4,_targetBSS.bssid,6)) {
@@ -4512,7 +4559,7 @@ bool RTW88IEEE80211::sendEAPOLKey(int step, const uint8_t *replay_counter,
 /*  Frame TX helpers                                                    */
 /* ------------------------------------------------------------------ */
 
-bool RTW88IEEE80211::txRawManagementFrame(const uint8_t *frame, uint32_t len)
+bool RTW88IEEE80211::txRawManagementFrame(const uint8_t *frame, uint32_t len, uint32_t awdlSession)
 {
     if (!frame || len < 24 || len > 4096)
         return false;
@@ -4526,10 +4573,10 @@ bool RTW88IEEE80211::txRawManagementFrame(const uint8_t *frame, uint32_t len)
 
     if (len >= 40 && RTW88AWDL::actionHeader(frame + 24, len - 24) && !canTransmitAWDL())
         return false;
-    return txMgmtFrame(frame, len);
+    return txMgmtFrame(frame, len, awdlSession);
 }
 
-bool RTW88IEEE80211::txMgmtFrame(const uint8_t *frame, uint32_t len)
+bool RTW88IEEE80211::txMgmtFrame(const uint8_t *frame, uint32_t len, uint32_t awdlSession)
 {
     if (!_powered || !frame || len < 24 || len > 4096 ||
         !_hw || !_hw->ops || !_hw->ops->tx || !_vif) return false;
@@ -4539,6 +4586,7 @@ bool RTW88IEEE80211::txMgmtFrame(const uint8_t *frame, uint32_t len)
         return wpa3TxMgmt(frame,len);
     struct sk_buff *skb = alloc_skb(len + 128, GFP_ATOMIC);
     if (!skb) return false;
+    skb->awdl_session = awdlSession;
     skb_reserve(skb, 128); /* headroom for TX descriptor (48 B) + pkt_offset padding */
     skb_put_data(skb, frame, len);
 

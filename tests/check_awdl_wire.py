@@ -9,11 +9,23 @@ include = Path(__file__).resolve().parents[1] / 'src/kext'
 fixture = r'''
 #include <cassert>
 #include "AirPortRTWAirBridge.hpp"
-#include "RTW88AWDLProtocol.hpp"
+#include "RTW88AWDLLegacy.hpp"
 #include "../compat/rtw88_data_header.h"
 
 int main() {
     using namespace RTW88AWDL;
+    uint8_t tpl[48] = {24,40,0};
+    tpl[43]=2; tpl[44]=2; tpl[46]=0xab; tpl[47]=0xcd;
+    assert(validServiceTemplate(tpl,sizeof(tpl)));
+    assert(!validServiceTemplate(tpl,sizeof(tpl)-1));
+    uint8_t base[128]={};
+    base[40]=4; base[41]=1; base[43]=149;
+    base[44]=5; base[47]=18; base[50]=24;
+    assert(useServiceTemplate(base,93,sizeof(base),tpl,sizeof(tpl))==98);
+    assert(base[43]==149 && !memcmp(base+50,tpl,48));
+    assert(!useServiceTemplate(base,98,98,tpl,sizeof(tpl)+1));
+    tpl[43]=18;
+    assert(!validServiceTemplate(tpl,sizeof(tpl)));
     uint16_t type = 0;
     size_t offset = 0;
     uint8_t packet[78] = {};

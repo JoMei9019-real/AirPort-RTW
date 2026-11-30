@@ -6,11 +6,16 @@
 #include "RTW88AWDLManager.hpp"
 #include "RTW88IEEE80211.hpp"
 #include <kern/clock.h>
+#include <libkern/OSByteOrder.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <kern/task.h>
+#include "RTW88AWDLLegacy.hpp"
 #include <mach/mach_time.h>
 
 namespace {
 constexpr char kPendingAppleSync[] = "AirPortRTWPendingSyncRequest";
 constexpr uint64_t kAWDLPeerLifetimeUS = 5000000ULL;
+static_assert(sizeof(apple80211_awdl_sync_channel_sequence) == 400);
 constexpr uint64_t kAirDropReceiverIntentLifetimeUS = 60000000ULL;
 template <typename R> struct AWDLResult {
     R value{};
@@ -99,6 +104,7 @@ void RTW88AWDLManager::suspendForPowerTransition()
         const bool alreadySuspended = __atomic_exchange_n(&_powerSuspended, true, __ATOMIC_ACQ_REL);
         if (_timer) _timer->cancelTimeout();
         if (alreadySuspended) return;
+        endEventSession(true);
         ++_powerSuspends;
         if (_backend && _backend->isPowered())
             _backend->restoreSTAChannelAfterAWDL();
@@ -224,6 +230,7 @@ void RTW88AWDLManager::setVirtualInterface(UInt role, IO80211VirtualInterface *i
     return awdlGated<void>(_workLoop, _owner, [&]() -> void {
     if (role == APPLE80211_VIF_AWDL) {
         if (_awdlInterface != interface && interface) {
+            if (_awdlInterface) endEventSession(false);
             // SET 117 can arrive synchronously while IO80211 attaches this VIF.
             auto *pending = interface->getProperty(kPendingAppleSync);
             _appleSyncRequested = pending == kOSBooleanTrue;
@@ -251,6 +258,8 @@ void RTW88AWDLManager::clearVirtualInterface(IO80211VirtualInterface *interface)
 {
     return awdlGated<void>(_workLoop, _owner, [&]() -> void {
     if (interface && _awdlInterface == interface) {
+        endEventSession(false);
+        _syncChannelSequenceLength = 0;
         _appleSyncRequested = false;
         if (_backend) _backend->restoreSTAChannelAfterAWDL();
         _awdlInterface = nullptr;
@@ -376,6 +385,14 @@ void RTW88AWDLManager::setMasterChannel(uint32_t v)
 IOReturn RTW88AWDLManager::setSyncFrameTemplate(const void *payload, uint32_t length, bool fromIO80211)
 {
     return awdlGated<IOReturn>(_workLoop, _owner, [&]() -> IOReturn {
+    if (_legacyEvents && fromIO80211 &&
+        RTW88AWDL::validServiceTemplate(static_cast<const uint8_t *>(payload),length)) {
+        memcpy(_syncTLVs,payload,length);
+        _syncTLVLength = length;
+        _fallbackDeadlineUS = nowUS();
+        arm(1);
+        return kIOReturnSuccess;
+    }
     RTW88AWDL::Action parsed;
     if (!RTW88AWDL::parseAction((const uint8_t *)payload, length, parsed)) {
         if (_owner) _owner->setProperty("AWDL_TEMPLATE_REJECTED_LENGTH", (uint64_t)length, 32);
@@ -409,6 +426,7 @@ IOReturn RTW88AWDLManager::setSyncFrameTemplate(const void *payload, uint32_t le
     if (_syncTemplate) IOFree(_syncTemplate, _syncTemplateLength);
     if (_airTemplate) IOFree(_airTemplate, _airTemplateLength);
     _syncTemplate = raw; _syncTemplateLength = length;
+    if (fromIO80211) _syncTLVLength = 0;
     _airTemplate = air; _airTemplateLength = length + prefix;
     _action = normalized; _clock = clock; _nextActionUS = 0; _nextPSFUS = 0;
     _lastMIFEAW = 0; _lastMIFEAWValid = false;
@@ -431,6 +449,13 @@ IOReturn RTW88AWDLManager::copySyncFrameTemplate(void *payload, uint32_t *length
     return awdlGated<IOReturn>(_workLoop, _owner, [&]() -> IOReturn {
     if (!payload || !length)
         return kIOReturnBadArgument;
+    if (_syncTLVLength) {
+        uint32_t cap=*length;
+        *length=_syncTLVLength;
+        if (cap < *length) return kIOReturnNoSpace;
+        memcpy(payload,_syncTLVs,*length);
+        return kIOReturnSuccess;
+    }
     if (!_syncTemplate || !_syncTemplateLength)
         return kIOReturnNotReady;
 
@@ -546,12 +571,13 @@ void RTW88AWDLManager::arm(uint32_t milliseconds)
         _timer->setTimeoutMS(milliseconds);
 }
 
-bool RTW88AWDLManager::appleSyncRequested(IO80211VirtualInterface *interface)
+bool RTW88AWDLManager::reportedSyncEnabled(IO80211VirtualInterface *interface)
 {
     return awdlGated<bool>(_workLoop, _owner, [&]() -> bool {
+        if (powerSuspended() || !_backend || !_backend->isPowered()) return false;
         if (_awdlInterface)
-            return (!interface || interface == _awdlInterface) && _appleSyncRequested;
-        return interface && interface->getProperty(kPendingAppleSync) == kOSBooleanTrue;
+            return (!interface || interface == _awdlInterface) && _syncEnabled;
+        return interface && interface->getProperty(kPendingAppleSync) != kOSBooleanFalse;
     });
 }
 
@@ -567,6 +593,7 @@ IOReturn RTW88AWDLManager::setSyncEnabled(IO80211VirtualInterface *interface, bo
         }
         _appleSyncRequested = enabled;
         _syncEnabled = enabled;
+        if (!enabled) endEventSession(true);
         publishStats();
         if (!enabled) {
             if (_backend) _backend->restoreSTAChannelAfterAWDL();
@@ -879,7 +906,7 @@ bool RTW88AWDLManager::observeAction(const uint8_t *frame, uint32_t length, bool
         if (!memcmp(p.mac, frame + 10, 6)) { peer = &p; break; }
         if (p.seenUS < oldest->seenUS) oldest = &p;
     }
-    if (!peer) peer = oldest;
+    if (!peer) { peer = oldest; *peer = {}; }
     else if (peer->seenUS) ++_peerRefreshes;
     memcpy(peer->mac, frame + 10, 6);
     peer->clock = clock; peer->sequence = action.sequence; peer->commonLength = action.commonLength;
@@ -1111,6 +1138,13 @@ void RTW88AWDLManager::publishStats()
         !_airTemplate ? "waiting-io80211" :
         !_nativeSchedule ? "io80211-template" :
         (_appleControlMask & ~kAppleCtlVIF) ? "hybrid-bootstrap" : "driver-bootstrap";
+    _owner->setProperty("AWDL_LEGACY_EVENTS_ENABLED", _legacyEvents ? kOSBooleanTrue : kOSBooleanFalse);
+    _owner->setProperty("AWDL_PORT1_ACTIVE", _backend && _backend->awdlAckPortActive() ? kOSBooleanTrue : kOSBooleanFalse);
+    _owner->setProperty("AWDL_WINDOW_START_EVENTS", uint64_t(_starts), 32);
+    _owner->setProperty("AWDL_WINDOW_END_EVENTS", uint64_t(_ends), 32);
+    _owner->setProperty("AWDL_CACHE_EVENTS", uint64_t(_cacheEvents), 32);
+    _owner->setProperty("AWDL_UMI_ACK_EVENTS", uint64_t(_umiAck), 32);
+    _owner->setProperty("AWDL_UMI_FAIL_EVENTS", uint64_t(_umiFail), 32);
     _owner->setProperty("AWDL_SYNC_REQUESTED", _appleSyncRequested ? kOSBooleanTrue : kOSBooleanFalse);
     _owner->setProperty("AWDL_SCHEDULER_STATE", plane);
     _owner->setProperty("AWDL_CONTROL_PLANE", plane);
@@ -1302,12 +1336,233 @@ void RTW88AWDLManager::publishStats()
     _owner->setProperty("AWDL_CHANNEL_RESULT", (uint64_t)(uint32_t)_lastChannelResult, 32);
 }
 
+void RTW88AWDLManager::setLegacyEvents(bool enabled)
+{
+    awdlGated<void>(_workLoop, _owner, [&]() {
+        if (_legacyEvents == enabled) return;
+        _legacyEvents = enabled;
+        if (_backend) _backend->setAWDLAckPort(enabled);
+        endEventSession(true);
+        publishStats();
+    });
+}
+
+void RTW88AWDLManager::endEventSession(bool notify)
+{
+    bool close = _windowOpen && notify && _awdlInterface;
+    _windowOpen = _postedValid = false;
+    if (++_session == 0) ++_session;
+    if (_backend) _backend->resetMIStatus(_session);
+    _replyHead = _replyCount = 0;
+    bzero(_cached, sizeof(_cached));
+    _autoMI.length = _syncTLVLength = 0;
+    for (auto &entry : _queuedMI) entry.length = 0;
+    if (close) {
+        uint32_t ended[10] = {};
+        ++_ends;
+        _awdlInterface->postMessage(43, ended, sizeof(ended));
+    }
+}
+
+void RTW88AWDLManager::publishWindow(bool ready, const RTW88AWDL::Window &w, uint64_t now)
+{
+    if (!_awdlInterface || !_legacyEvents || !_syncEnabled || powerSuspended()) return;
+    const auto period = uint64_t(_clock.periodTU) * 1024;
+    if (!period || !_clock.presence) return;
+    const auto first = uint16_t(w.aw - w.aw % _clock.presence);
+    RTW88AWDL::LegacyChannel channel{APPLE80211_VERSION,w.channel,
+        uint32_t(APPLE80211_C_FLAG_20MHZ | (w.channel <= 14 ? APPLE80211_C_FLAG_2GHZ : APPLE80211_C_FLAG_5GHZ))};
+    if (_syncChannelSequenceLength == sizeof(apple80211_awdl_sync_channel_sequence) && _syncChannelSequence[5]) {
+        if (w.slot >= _syncChannelSequence[5] || w.slot >= 16) {
+            ready = false;
+        } else {
+            RTW88AWDL::LegacyChannel slot{};
+            memcpy(&slot, _syncChannelSequence + 12 + w.slot * sizeof(slot), sizeof(slot));
+            if (slot.number != w.channel) ready = false;
+            if (slot.version == APPLE80211_VERSION && slot.flags) channel = slot;
+        }
+    }
+    ready = ready && w.channel && RTW88AWDL::unicast(_action.syncAddress) &&
+            RTW88AWDL::unicast(_action.master);
+    if (_postedValid && _postedAW != first) _postedValid = false;
+    auto *vif = _awdlInterface;
+    uint32_t generation = _session;
+    if (_windowOpen && (!ready || _postedAW != first || _postedChannel != w.channel)) {
+        uint32_t ended[10] = {};
+        _windowOpen = false;
+        ++_ends;
+        vif->postMessage(43, ended, sizeof(ended));
+    }
+    if (!ready || _postedValid || _session != generation || w.elapsedUS >= period || now < w.elapsedUS) return;
+    RTW88AWDL::WindowStart event{};
+    event.counter = first;
+    event.syncState = memcmp(_action.syncAddress, _localAddress, 6) ? 2 : 1;
+    memcpy(event.syncMaster, _action.syncAddress, 6);
+    memcpy(event.topMaster, _action.master, 6);
+    event.startUSBigEndian = OSSwapHostToBigInt32(uint32_t(now - w.elapsedUS));
+    event.channel = channel;
+    _postedAW = first;
+    _postedChannel = w.channel;
+    _windowOpen = _postedValid = true;
+    ++_starts;
+    vif->postMessage(41, &event, sizeof(event));
+}
+
+IOReturn RTW88AWDLManager::cacheRequest(IO80211VirtualInterface *vif, const void *data)
+{
+    if (!data) return kIOReturnBadArgument;
+    return awdlGated<IOReturn>(_workLoop, _owner, [&]() -> IOReturn {
+        if (!_legacyEvents || vif != _awdlInterface || !vif || !_syncEnabled || powerSuspended())
+            return kIOReturnNotReady;
+        const auto *p = static_cast<const uint8_t *>(data);
+        const uint32_t op = RTW88AWDL::le32(p+4);
+        if (op != 0 && op != 2 && op != 6) return kIOReturnUnsupported;
+        if (!RTW88AWDL::unicast(p+8)) return kIOReturnBadArgument;
+        if (_replyCount == 8) return kIOReturnNoSpace;
+        uint8_t *found = nullptr, *empty = nullptr;
+        for (auto &addr : _cached) {
+            if (!memcmp(addr,p+8,6)) found = addr;
+            if (!RTW88AWDL::unicast(addr)) empty = addr;
+        }
+        if (op == 2) {
+            if (found) bzero(found,6);
+        } else if (!found) {
+            if (!empty) return kIOReturnNoSpace;
+            memcpy(empty,p+8,6);
+        }
+        auto &reply = _replies[(_replyHead+_replyCount++)%8];
+        reply.op = op == 2 ? 3 : 1;
+        memcpy(reply.mac,p+8,6);
+        arm(1);
+        return kIOReturnSuccess;
+    });
+}
+
+void RTW88AWDLManager::deliverCompletions()
+{
+    const auto generation = _session;
+    auto count = _replyCount;
+    while (count-- && generation == _session && _replyCount) {
+        const auto reply = _replies[_replyHead];
+        _replyHead = (_replyHead+1)%8;
+        --_replyCount;
+        alignas(8) uint8_t event[464] = {};
+        event[4] = reply.op;
+        memcpy(event+8,reply.mac,6);
+        ++_cacheEvents;
+        _awdlInterface->postMessage(51,event,sizeof(event));
+    }
+    uint8_t status[7];
+    for (unsigned i = 0; i < 16 && generation == _session &&
+         _backend->takeMIStatus(generation,status); ++i) {
+        if (status[6]) ++_umiFail;
+        else ++_umiAck;
+        _awdlInterface->postMessage(69,status,sizeof(status));
+    }
+}
+
+IOReturn RTW88AWDLManager::miRequest(IO80211VirtualInterface *vif, const void *data, bool automatic)
+{
+    if (!data) return kIOReturnBadArgument;
+    return awdlGated<IOReturn>(_workLoop,_owner,[&]() -> IOReturn {
+        if (!_legacyEvents || !_awdlInterface || _awdlInterface != vif || powerSuspended())
+            return kIOReturnNotReady;
+        RTW88AWDL::MIRequest req;
+        memcpy(&req,data,sizeof(req));
+        if (req.version > APPLE80211_VERSION || req.subtype != 6) return kIOReturnBadArgument;
+        if (automatic && !req.bytes && !req.length) { _autoMI.length=0; return kIOReturnSuccess; }
+        const uint8_t broadcast[6] = {255,255,255,255,255,255};
+        const bool group = !memcmp(req.destination,broadcast,6);
+        if (!group && (automatic || !RTW88AWDL::unicast(req.destination) ||
+            !memcmp(req.destination,_localAddress,6))) return kIOReturnBadArgument;
+        const uintptr_t address = reinterpret_cast<uintptr_t>(req.bytes);
+        if (req.length < 43 || req.length > sizeof(_autoMI.bytes) ||
+            address < 0xffffff8000000000ULL || address > UINTPTR_MAX - req.length)
+            return kIOReturnBadArgument;
+        MI *dst = automatic ? &_autoMI : nullptr;
+        if (!automatic) for (auto &entry : _queuedMI) {
+            if (entry.length && !memcmp(entry.mac,req.destination,6)) { dst=&entry; break; }
+            if (!dst && !entry.length) dst=&entry;
+        }
+        if (!dst) return kIOReturnNoSpace;
+        // Apple owns this indirect buffer. Validate a bounded snapshot, leaving
+        // any previous template intact if the range cannot be read.
+        auto *snapshot = static_cast<uint8_t *>(IOMalloc(req.length));
+        if (!snapshot) return kIOReturnNoMemory;
+        auto *source = IOMemoryDescriptor::withAddressRange(address, req.length, kIODirectionOut, kernel_task);
+        bool valid = false;
+        if (source) {
+            if (source->prepare() == kIOReturnSuccess) {
+                valid = source->readBytes(0, snapshot, req.length) == req.length &&
+                        RTW88AWDL::validServiceTemplate(snapshot, req.length);
+                source->complete();
+            }
+            source->release();
+        }
+        if (valid) {
+            memcpy(dst->bytes, snapshot, req.length);
+            memcpy(dst->mac, req.destination, sizeof(dst->mac));
+            dst->length = req.length;
+            dst->queuedUS = nowUS();
+        }
+        IOFree(snapshot, req.length);
+        if (!valid) return kIOReturnBadArgument;
+        arm(1);
+        return kIOReturnSuccess;
+    });
+}
+
+bool RTW88AWDLManager::sendMI(const RTW88AWDL::Action &action, const RTW88AWDL::Window &w, uint64_t now, bool periodic)
+{
+    MI *mi = periodic ? &_autoMI : nullptr;
+    if (!periodic) for (auto &entry : _queuedMI) {
+        if (!entry.length) continue;
+        if (now < entry.queuedUS || now-entry.queuedUS > 750000) { entry.length=0; continue; }
+        if (RTW88AWDL::unicast(entry.mac)) {
+            bool overlap = false;
+            for (const auto &p : _peers) {
+                if (!p.valid || memcmp(p.mac,entry.mac,6) || now < p.seenUS ||
+                    now-p.seenUS > kAWDLPeerLifetimeUS) continue;
+                const auto pw=RTW88AWDL::window(p.clock,p.sequence,now);
+                overlap=pw.channel==w.channel && RTW88AWDL::insideGuard(pw);
+                break;
+            }
+            if (!overlap) continue;
+        }
+        mi=&entry; break;
+    }
+    if (!mi || !mi->length) return false;
+    size_t n=RTW88AWDL::buildNativeAction(_txBuffer,RTW88AWDL::MaxFrame,_localAddress,action,3);
+    n=RTW88AWDL::useServiceTemplate(_txBuffer,n,RTW88AWDL::MaxFrame,mi->bytes,mi->length);
+    if (!n) return false;
+    memcpy(_txBuffer+4,mi->mac,6);
+    // Generated frames always start with the sync TLV immediately after the action header.
+    RTW88AWDL::put16(_txBuffer+22,(_actionSequence++ & 4095)<<4);
+    RTW88AWDL::put32(_txBuffer+32,uint32_t(now));
+    RTW88AWDL::put32(_txBuffer+36,uint32_t(now));
+    auto *sync = _txBuffer+43;
+    sync[0]=w.channel;
+    RTW88AWDL::put16(sync+1,w.remainingTU);
+    RTW88AWDL::put16(sync+29,w.aw);
+    RTW88AWDL::put16(sync+31,w.aw);
+    auto commonUS=uint64_t(action.commonLength)*1024;
+    RTW88AWDL::put16(sync+15,w.elapsedUS < commonUS ? (commonUS-w.elapsedUS)/1024 : 0);
+    bool sent=_backend->txRawManagementFrame(_txBuffer,uint32_t(n),RTW88AWDL::unicast(mi->mac) ? _session : 0);
+    if (sent && !periodic) mi->length=0;
+    return sent;
+}
+
 bool RTW88AWDLManager::tick()
 {
     return awdlGated<bool>(_workLoop, _owner, [&]() -> bool {
     if (powerSuspended() || !_backend || !_backend->isPowered() ||
         !_syncEnabled || !_awdlInterface || !_txBuffer) return false;
     uint64_t now = nowUS();
+    if (_legacyEvents) {
+        const auto session = _session;
+        deliverCompletions();
+        if (session != _session) return false;
+    }
     refreshReceiverIntent(now);
     if (!_airTemplate) {
         if (!_fallbackDeadlineUS) _fallbackDeadlineUS = now + 1500000ULL;
@@ -1391,10 +1646,22 @@ bool RTW88AWDLManager::tick()
             schedulePeer = &peer;
     }
 
+    // Overlay Apple's slots for this tick. Switching to passive immediately
+    // restores the radio's own sequence, including while a peer is present.
+    auto txAction = _action;
+    if (_legacyEvents && _nativeSchedule &&
+        _syncChannelSequenceLength == sizeof(apple80211_awdl_sync_channel_sequence) &&
+        _syncChannelSequence[5]) {
+        for (unsigned i = 0; i < sizeof(txAction.sequence.channel); ++i) {
+            const uint32_t ch = i < _syncChannelSequence[5]
+                ? RTW88AWDL::le32(_syncChannelSequence + 16 + i * 12) : 0;
+            txAction.sequence.channel[i] = isConcreteChannel(ch) ? uint8_t(ch) : 0;
+        }
+    }
     const RTW88AWDL::Clock &operatingClock = schedulePeer ? schedulePeer->clock : _clock;
-    const RTW88AWDL::Sequence &operatingSequence = schedulePeer ? schedulePeer->sequence : _action.sequence;
+    const RTW88AWDL::Sequence &operatingSequence = schedulePeer ? schedulePeer->sequence : txAction.sequence;
     const uint16_t operatingCommonLength = schedulePeer && schedulePeer->commonLength
-        ? schedulePeer->commonLength : _action.commonLength;
+        ? schedulePeer->commonLength : txAction.commonLength;
     auto window = RTW88AWDL::window(operatingClock, operatingSequence, now);
 
     /* One RTL88 PHY must time-share infrastructure STA and AWDL. Apple AWDL
@@ -1445,7 +1712,7 @@ bool RTW88AWDLManager::tick()
     }
     const uint64_t commonUS = uint64_t(operatingCommonLength ?
                                        operatingCommonLength :
-                                       (schedulePeer ? operatingClock.periodTU : _action.awPeriod)) * 1024ULL;
+                                       (schedulePeer ? operatingClock.periodTU : txAction.awPeriod)) * 1024ULL;
     const uint64_t guardUS = 3ULL * 1024ULL;
     const bool inCommonWindow = !offChannelWanted ||
         (commonUS > guardUS * 2 && window.elapsedUS >= guardUS &&
@@ -1507,17 +1774,18 @@ bool RTW88AWDLManager::tick()
          * traffic. Queue them from bpfOutputPacket and emit them only while
          * the single RTL PHY actually owns an AWDL availability window. */
         drainActions(now);
+        if (_legacyEvents) sendMI(txAction, after, now, false);
         if (_nativeSchedule) {
             /* Our own PSF/MIF must still be stamped against our advertised
              * control schedule. If peer-driven radio ownership currently
              * differs, wait for an overlapping channel instead of publishing
              * contradictory timing fields. */
-            const auto controlWindow = RTW88AWDL::window(_clock, _action.sequence, now);
+            const auto controlWindow = RTW88AWDL::window(_clock, txAction.sequence, now);
             const bool controlReady = controlWindow.channel &&
                 controlWindow.channel == after.channel && RTW88AWDL::insideGuard(controlWindow);
             if (controlReady) {
-                const uint64_t commonCenterUS = (uint64_t(_action.commonLength) * 1024) / 2;
-                const uint32_t eaw = _action.presence ? uint32_t(controlWindow.aw / _action.presence) : 0;
+                const uint64_t commonCenterUS = (uint64_t(txAction.commonLength) * 1024) / 2;
+                const uint32_t eaw = txAction.presence ? uint32_t(controlWindow.aw / txAction.presence) : 0;
                 const bool mifDue = (!_lastMIFEAWValid || eaw != _lastMIFEAW) &&
                     controlWindow.elapsedUS >= commonCenterUS;
                 if (mifDue) {
@@ -1529,35 +1797,40 @@ bool RTW88AWDLManager::tick()
                         infraChannel = _backend->infrastructureChannel();
                     }
                     uint32_t frameLength=(uint32_t)RTW88AWDL::buildNativeAction(
-                        _txBuffer,RTW88AWDL::MaxFrame,_localAddress,_action,3,
+                        _txBuffer,RTW88AWDL::MaxFrame,_localAddress,txAction,3,
                         _localAirDropServiceId,
                         _localAirDropServiceIdLength,
                         infraAddress,infraBSSID,infraChannel);
-                    RTW88AWDL::stamp(_txBuffer,_action,controlWindow,now,_actionSequence++);
-                    if (frameLength && _backend->txRawManagementFrame(_txBuffer,frameLength)) {
+                    RTW88AWDL::stamp(_txBuffer,txAction,controlWindow,now,_actionSequence++);
+                    const bool nativeMI = _legacyEvents && _autoMI.length;
+                    if (nativeMI ? sendMI(txAction, controlWindow, now, true) :
+                        frameLength && _backend->txRawManagementFrame(_txBuffer,frameLength)) {
                         ++_actionTx; ++_mifTx;
-                        if (_localAirDropServiceIdLength == 12)
+                        if (!nativeMI && _localAirDropServiceIdLength == 12)
                             ++_nativeServiceResponseTx;
                         _lastMIFEAW=eaw; _lastMIFEAWValid=true;
                     }
                 }
                 if (now >= _nextPSFUS) {
                     uint32_t frameLength=(uint32_t)RTW88AWDL::buildNativeAction(
-                        _txBuffer,RTW88AWDL::MaxFrame,_localAddress,_action,0,
+                        _txBuffer,RTW88AWDL::MaxFrame,_localAddress,txAction,0,
                         nullptr,0);
-                    RTW88AWDL::stamp(_txBuffer,_action,controlWindow,now,_actionSequence++);
+                    if (_legacyEvents && _syncTLVLength)
+                        frameLength=RTW88AWDL::useServiceTemplate(_txBuffer,frameLength,RTW88AWDL::MaxFrame,_syncTLVs,_syncTLVLength);
+                    RTW88AWDL::stamp(_txBuffer,txAction,controlWindow,now,_actionSequence++);
                     if (frameLength && _backend->txRawManagementFrame(_txBuffer,frameLength)) {
                         ++_actionTx; ++_psfTx;
-                        _nextPSFUS = now + uint64_t(_action.afPeriod) * 1024;
+                        _nextPSFUS = now + uint64_t(txAction.afPeriod) * 1024;
                     }
                 }
             }
         } else if (now >= _nextActionUS) {
+            if (_legacyEvents && _autoMI.length) sendMI(txAction, after, now, true);
             memcpy(_txBuffer, _airTemplate, _airTemplateLength);
-            RTW88AWDL::stamp(_txBuffer, _action, after, now, _actionSequence++);
+            RTW88AWDL::stamp(_txBuffer, txAction, after, now, _actionSequence++);
             if (_airTemplateLength &&
                 _backend->txRawManagementFrame(_txBuffer, _airTemplateLength)) ++_actionTx;
-            _nextActionUS = now + uint64_t(_action.afPeriod) * 1024;
+            _nextActionUS = now + uint64_t(txAction.afPeriod) * 1024;
         }
         drainData(now, after);
     } else {
@@ -1581,6 +1854,12 @@ bool RTW88AWDLManager::tick()
                 break;
             }
         }
+    }
+    if (_legacyEvents) {
+        // Publish only real radio ownership overlapping the advertised schedule.
+        const auto advertised = RTW88AWDL::window(_clock, txAction.sequence, now);
+        publishWindow(ready && _radioChannelAfter == after.channel &&
+                      advertised.channel == after.channel, advertised, now);
     }
     if (now >= _lastStatsUS + 1000000) { publishStats(); _lastStatsUS = now; }
     /* Connected coexistence needs sub-window resolution: a 16 ms retry can

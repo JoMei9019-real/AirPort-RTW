@@ -193,6 +193,8 @@ public:
     IOReturn  start();       /* probe: chip info, efuse, register hw */
     void      stop();        /* full teardown */
     IOReturn setReceiveMulticast(bool active);
+    void setAWDLAckPort(bool requested);
+    bool awdlAckPortActive() const { return _awdlPortOwned; }
     IOReturn setAWDLReceiveMode(bool active);
     bool copyAWDLReceiveFilter(uint32_t &rcr, bool &permissive) const;
     IOReturn setAWDLChannel(uint16_t channel);
@@ -224,7 +226,9 @@ public:
     uint32_t  txBatchFlushes() const { return __atomic_load_n(&_txBatchFlushes, __ATOMIC_RELAXED); }
     uint32_t  txBatchPending() const { return __atomic_load_n(&_txBatchPending, __ATOMIC_RELAXED); }
     void      setTxBatchEnabled(bool enabled) { _txBatchEnabled = enabled; }
-    bool      txRawManagementFrame(const uint8_t *frame, uint32_t len);
+    bool      txRawManagementFrame(const uint8_t *frame, uint32_t len, uint32_t awdlSession = 0);
+    bool takeMIStatus(uint32_t session, uint8_t status[7]);
+    void resetMIStatus(uint32_t session);
     /* Native AWDL Ethernet -> 802.11 direct data encapsulation. Consumes m. */
     bool      txAWDLDataFrame(mbuf_t m);
     void      getMACAddress(uint8_t *mac);
@@ -460,7 +464,7 @@ private:
     static void reorderTimerFired(OSObject *owner, IOTimerEventSource *t);
 
     /* Frame transmission helpers */
-    bool      txMgmtFrame(const uint8_t *frame, uint32_t len);
+    bool      txMgmtFrame(const uint8_t *frame, uint32_t len, uint32_t awdlSession = 0);
     bool      txNullFunc(bool powerSave);
     bool      txProbeRequest();
     bool      txDataFrame(mbuf_t m);
@@ -502,6 +506,10 @@ private:
     IOWorkLoop         *_wl           = nullptr;
     IOCommandGate      *_gate         = nullptr;
     IOTimerEventSource *_timer        = nullptr;
+    bool _awdlPortRequested = false, _awdlPortOwned = false;
+    IOSimpleLock *_miLock = nullptr;
+    uint32_t _miSession = 0;
+    uint8_t _miStatus[16][7] = {}, _miHead = 0, _miCount = 0;
     IOLock             *_lock         = nullptr;
 
     RTW88State          _state        = RTW88_STATE_IDLE;

@@ -39,7 +39,9 @@ def verify(path):
         binary = archive.read(binary_name)
         assert struct.unpack_from('<II', binary) == (0xfeedfacf, 0x1000007), 'Expected thin x86_64 Mach-O'
         assert VERSION.encode() + b'\0' in binary
-        assert b'2.0.0-beta.26' in binary and b'AWDL_SYNC_REQUESTED' in binary
+        assert b'2.0.0-beta.27' in binary and b'AWDL_SYNC_REQUESTED' in binary
+        for marker in (b'AWDL_PORT1_ACTIVE', b'AWDL_WINDOW_START_EVENTS', b'AWDL_CACHE_EVENTS', b'AWDL_UMI_ACK_EVENTS'):
+            assert marker in binary
         assert archive.getinfo(binary_name).external_attr >> 16 & 0o111, 'Missing executable mode'
         bridge_plist = plistlib.loads(archive.read('AirBridge.kext/Contents/Info.plist'))
         assert bridge_plist['OSBundleLibraries'][info['CFBundleIdentifier']] == VERSION
@@ -99,7 +101,7 @@ def package(kext, output):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kext', type=Path, default=ROOT / 'build/out/AirPortRTW.kext')
-    parser.add_argument('--output', type=Path, default=ROOT / ('build/AirPortRTW-2.0.0-beta.26.zip'))
+    parser.add_argument('--output', type=Path, default=ROOT / ('build/AirPortRTW-2.0.0-beta.27.zip'))
     parser.add_argument('--verify', type=Path, help='Verify an existing ZIP without packaging')
     args = parser.parse_args()
     if args.verify:
