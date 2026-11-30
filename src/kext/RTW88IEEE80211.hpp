@@ -230,7 +230,7 @@ public:
     bool takeMIStatus(uint32_t session, uint8_t status[7]);
     void resetMIStatus(uint32_t session);
     /* Native AWDL Ethernet -> 802.11 direct data encapsulation. Consumes m. */
-    bool      txAWDLDataFrame(mbuf_t m);
+    bool      txAWDLDataFrame(mbuf_t m, uint8_t rateMbps);
     void      getMACAddress(uint8_t *mac);
     bool      getPermanentMACAddress(uint8_t *mac) const;
     struct RadioTelemetry {

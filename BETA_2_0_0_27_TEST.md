@@ -3,7 +3,10 @@
 The RTL8821CE can reserve the Realtek second MAC port for the AWDL address
 and BSSID while the infrastructure station uses port 0. This lets the radio
 acknowledge unicast packets addressed to awdl0. The other chips retain their
-existing receive paths.
+existing receive paths. Eligible RTL8821CE unicast data uses the destination
+peer's smoothed receive signal to select 6, 12 or 24 Mb/s with hardware retry
+fallback. AWDL_LAST_UNICAST_RATE_REQUEST_MBPS is the last submitted starting
+rate, not a throughput measurement.
 
 GET 117 reports running software sync. AWDL_SYNC_REQUESTED separately records
 Apple's request. On the supported IO80211FamilyLegacy UUID, observe mode enables

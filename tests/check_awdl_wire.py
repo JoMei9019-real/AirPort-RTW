@@ -14,6 +14,15 @@ fixture = r'''
 
 int main() {
     using namespace RTW88AWDL;
+    PeerDataRate rate;
+    rate.observe(-60,1); assert(rate.forUnicast(1)==12);
+    rate.observe(-60,1000000); assert(rate.forUnicast(1000000)==12);
+    rate.observe(-60,1000001); assert(rate.forUnicast(1000001)==24);
+    for (unsigned i=1; i<30; ++i) rate.observe(-90,1000001+i);
+    assert(rate.forUnicast(1000031)==6);
+    assert(rate.forUnicast(6000031)==12);
+    rate.observe(0,6000032); assert(rate.forUnicast(6000032)==12);
+    rate.observe(-65,6000033); assert(rate.forUnicast(6000033)==12);
     uint8_t tpl[48] = {24,40,0};
     tpl[43]=2; tpl[44]=2; tpl[46]=0xab; tpl[47]=0xcd;
     assert(validServiceTemplate(tpl,sizeof(tpl)));

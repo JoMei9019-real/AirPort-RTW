@@ -23,6 +23,7 @@ struct sk_buff {
     u32       data_len; /* fragment length */
     u16       protocol;
     u8        pkt_type;
+    u8        awdl_rate_mbps; /* optional AWDL unicast descriptor rate */
     u32       priority;       /* 802.11 TID — becomes the TX-desc qsel */
     u16       queue_mapping;  /* AC index — selects the hw TX ring (ac_to_hwq) */
     u32       ip_summed;

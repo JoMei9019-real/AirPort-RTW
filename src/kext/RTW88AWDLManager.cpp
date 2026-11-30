@@ -871,7 +871,7 @@ bool RTW88AWDLManager::enqueueData(mbuf_t m)
     });
 }
 
-bool RTW88AWDLManager::observeAction(const uint8_t *frame, uint32_t length, bool *presenceDue)
+bool RTW88AWDLManager::observeAction(const uint8_t *frame, uint32_t length, int8_t rssi, bool *presenceDue)
 {
     return awdlGated<bool>(_workLoop, _owner, [&]() -> bool {
     if (presenceDue) *presenceDue = false;
@@ -909,6 +909,7 @@ bool RTW88AWDLManager::observeAction(const uint8_t *frame, uint32_t length, bool
     if (!peer) { peer = oldest; *peer = {}; }
     else if (peer->seenUS) ++_peerRefreshes;
     memcpy(peer->mac, frame + 10, 6);
+    if (_legacyEvents) peer->rate.observe(rssi, now);
     peer->clock = clock; peer->sequence = action.sequence; peer->commonLength = action.commonLength;
     peer->nextAwChannel = action.nextAwChannel; peer->seenUS = now;
     /* OpenAWDL only flips the peer's fully-valid lifecycle state after MIF +
@@ -1094,6 +1095,7 @@ void RTW88AWDLManager::drainData(uint64_t now, const RTW88AWDL::Window &window)
             continue;
         }
         bool ready = false;
+        uint8_t rateMbps = 0;
         bool peerFound = (destination[0] & 1) != 0;
         if (destination[0] & 1) {
             ready = RTW88AWDL::multicastWindow(window);
@@ -1106,6 +1108,8 @@ void RTW88AWDLManager::drainData(uint64_t now, const RTW88AWDL::Window &window)
                 if (!peer.seenUS || now < peer.seenUS ||
                     now - peer.seenUS > kAWDLPeerLifetimeUS || memcmp(destination, peer.mac, 6)) continue;
                 peerFound = true;
+                if (_legacyEvents && _backend->awdlAckPortActive())
+                    rateMbps = peer.rate.forUnicast(now);
                 const auto pw = RTW88AWDL::window(peer.clock, peer.sequence, now);
                 ready = pw.channel == window.channel && RTW88AWDL::insideGuard(pw);
                 break;
@@ -1115,8 +1119,10 @@ void RTW88AWDLManager::drainData(uint64_t now, const RTW88AWDL::Window &window)
         const bool radioReady = _backend->canTransmitAWDL();
         if (ready && submitted < 16 && radioReady) {
             ++_dataTxAttempts;
-            if (_backend->txAWDLDataFrame(entry.packet)) ++_dataTx;
-            else { ++_dataDropped; ++_dataTxFailures; }
+            if (_backend->txAWDLDataFrame(entry.packet, rateMbps)) {
+                ++_dataTx;
+                if (rateMbps) _lastDataRateMbps = rateMbps;
+            } else { ++_dataDropped; ++_dataTxFailures; }
             ++submitted;
         } else {
             if (!peerFound && !(destination[0] & 1)) ++_dataPeerDeferred;
@@ -1139,6 +1145,7 @@ void RTW88AWDLManager::publishStats()
         !_nativeSchedule ? "io80211-template" :
         (_appleControlMask & ~kAppleCtlVIF) ? "hybrid-bootstrap" : "driver-bootstrap";
     _owner->setProperty("AWDL_LEGACY_EVENTS_ENABLED", _legacyEvents ? kOSBooleanTrue : kOSBooleanFalse);
+    _owner->setProperty("AWDL_LAST_UNICAST_RATE_REQUEST_MBPS", uint64_t(_lastDataRateMbps), 32);
     _owner->setProperty("AWDL_PORT1_ACTIVE", _backend && _backend->awdlAckPortActive() ? kOSBooleanTrue : kOSBooleanFalse);
     _owner->setProperty("AWDL_WINDOW_START_EVENTS", uint64_t(_starts), 32);
     _owner->setProperty("AWDL_WINDOW_END_EVENTS", uint64_t(_ends), 32);
@@ -1353,7 +1360,8 @@ void RTW88AWDLManager::endEventSession(bool notify)
     _windowOpen = _postedValid = false;
     if (++_session == 0) ++_session;
     if (_backend) _backend->resetMIStatus(_session);
-    _replyHead = _replyCount = 0;
+    _replyHead = _replyCount = _lastDataRateMbps = 0;
+    for (auto &peer : _peers) peer.rate = {};
     bzero(_cached, sizeof(_cached));
     _autoMI.length = _syncTLVLength = 0;
     for (auto &entry : _queuedMI) entry.length = 0;

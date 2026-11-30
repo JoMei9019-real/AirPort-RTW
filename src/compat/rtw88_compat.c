@@ -1245,6 +1245,15 @@ int rtw88_tx_batch_write(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
         return -ESHUTDOWN;
     }
     rtw_tx_pkt_info_update(dev, &info, sta, skb);
+    const u8 rate = skb->awdl_rate_mbps;
+    if ((rate == 6 || rate == 12 || rate == 24) && !sta && !info.bmc &&
+        dev->chip->id == RTW_CHIP_TYPE_8821C) {
+        /* OFDM on both bands. Let the chip fall back on hardware retries. */
+        info.rate = rate == 24 ? DESC_RATE24M : rate == 12 ? DESC_RATE12M : DESC_RATE6M;
+        info.rate_id = RTW_RATEID_G;
+        info.use_rate = true;
+        info.dis_rate_fallback = false;
+    }
     int ret = rtw_hci_tx_write(dev, &info, skb);
     if (ret) ieee80211_free_txskb(hw, skb);
     /* A rejected frame must not strand earlier accepted descriptors. */

@@ -86,6 +86,39 @@ inline bool unicast(const uint8_t *p) {
     uint8_t any=0; for (unsigned i=0;i<6;++i) any|=p[i];
     return any && !(p[0]&1);
 }
+// The PCIe firmware exposes ACK/no-ACK for management TX, but no per-peer
+// retry histogram here. Use the signal of the destination's own AWDL frames.
+struct PeerDataRate {
+    uint64_t sampleUS = 0, changedUS = 0;
+    int signalTimes8 = 0;
+    uint8_t mbps = 12;
+
+    void observe(int8_t dbm, uint64_t now) {
+        if (dbm >= 0 || dbm == -128) return;
+        if (!sampleUS || now < sampleUS || now - sampleUS >= 5000000) {
+            signalTimes8 = 8 * dbm;
+            mbps = 12;
+            changedUS = now;
+        } else {
+            signalTimes8 += dbm - signalTimes8 / 8;
+        }
+        sampleUS = now;
+        // Lower the selected rate immediately on a weakening signal. Require
+        // 3 dB of margin and one second before raising it again.
+        const int signal = signalTimes8 / 8;
+        const uint8_t ceiling = signal < -80 ? 6 : signal < -70 ? 12 : 24;
+        const uint8_t next = signal < -77 ? 6 : signal < -67 ? 12 : 24;
+        if (mbps > ceiling || (next > mbps && now - changedUS >= 1000000)) {
+            mbps = mbps > ceiling ? ceiling : next;
+            changedUS = now;
+        }
+    }
+
+    uint8_t forUnicast(uint64_t now) const {
+        return sampleUS && now >= sampleUS && now - sampleUS < 5000000 ? mbps : 12;
+    }
+};
+
 struct Sequence {
     uint8_t channel[16] = {};
     uint8_t count = 0, stride = 0, encoding = 0;

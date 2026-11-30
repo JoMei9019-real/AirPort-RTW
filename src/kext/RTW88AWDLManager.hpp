@@ -63,7 +63,7 @@ public:
     void noteAppleControl(uint32_t bit);
     uint32_t appleControlMask() const { return _appleControlMask; }
     void setLocalAddress(const uint8_t *mac);
-    bool observeAction(const uint8_t *frame, uint32_t length, bool *presenceDue = nullptr);
+    bool observeAction(const uint8_t *frame, uint32_t length, int8_t rssi, bool *presenceDue = nullptr);
     uint32_t expirePublishedPeers(uint8_t *outMacs, uint32_t capacity);
     bool enqueueActionFrame(mbuf_t m); // consumes the mbuf on every path
     unsigned availableTxSlots();
@@ -211,7 +211,7 @@ private:
     void deliverCompletions();
     bool sendMI(const RTW88AWDL::Action &action, const RTW88AWDL::Window &window, uint64_t now, bool periodic);
     bool _legacyEvents = false, _windowOpen = false, _postedValid = false;
-    uint8_t _postedChannel = 0;
+    uint8_t _postedChannel = 0, _lastDataRateMbps = 0;
     uint16_t _postedAW = 0;
     uint32_t _session = 1, _starts = 0, _ends = 0, _cacheEvents = 0, _umiAck = 0, _umiFail = 0;
     struct CacheReply { uint8_t op, mac[6]; };
@@ -224,6 +224,7 @@ private:
     struct Peer {
         uint8_t mac[6] = {};
         uint64_t seenUS = 0;
+        RTW88AWDL::PeerDataRate rate;
         RTW88AWDL::Sequence sequence;
         RTW88AWDL::Clock clock;
         uint16_t commonLength = 0;

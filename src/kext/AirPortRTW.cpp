@@ -4075,7 +4075,7 @@ void AirPortRTW::injectRxActionFrame(const uint8_t *frame, uint32_t len,
     if (!rtw88IsAWDLActionFrame(frame, len, &subtype))
         return;
     bool presenceDue = false;
-    const bool validatedPeer = _awdlManager->observeAction(frame, len, &presenceDue);
+    const bool validatedPeer = _awdlManager->observeAction(frame, len, rssi, &presenceDue);
 
     IOService *bridge = _airBridgeNativeRequested && _bridgeCategory ? copyClientWithCategory(_bridgeCategory) : nullptr;
     if (bridge || _awdlAppleActionRx) {

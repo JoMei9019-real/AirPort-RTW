@@ -46,10 +46,13 @@ constexpr int RTW_FLAG_RUNNING=0;
 using thread_t=uintptr_t;
 thread_t threadId=1;
 uintptr_t rtw88_tx_thread_id(){return threadId;}
-struct sk_buff { bool freed=false; };
+using u8 = uint8_t;
+struct sk_buff { bool freed=false; u8 awdl_rate_mbps=0; bool group=false; };
 struct ieee80211_sta {};
-struct rtw_tx_pkt_info { int unused; };
-struct rtw_dev { unsigned long flags[1]={1}; };
+enum { RTW_CHIP_TYPE_8821C=1, DESC_RATE6M=4, DESC_RATE12M=6, DESC_RATE24M=8, RTW_RATEID_G=7 };
+struct rtw_tx_pkt_info { int rate, rate_id; bool bmc, use_rate, dis_rate_fallback; };
+struct Chip { int id=RTW_CHIP_TYPE_8821C; };
+struct rtw_dev { unsigned long flags[1]={1}; Chip hwChip; Chip *chip=&hwChip; };
 struct ieee80211_tx_control { ieee80211_sta *sta; };
 struct ieee80211_hw;
 struct Ops { void (*tx)(ieee80211_hw*,ieee80211_tx_control*,sk_buff*); };
@@ -57,8 +60,10 @@ struct ieee80211_hw { rtw_dev *priv; Ops *ops; };
 int freed=0,writes=0,kicks=0,pending=0,retCode=0,maxPending=0;
 bool test_bit(int,unsigned long *p){return *p&1;}
 void ieee80211_free_txskb(ieee80211_hw*,sk_buff *s){assert(s&&!s->freed);s->freed=true;++freed;}
-void rtw_tx_pkt_info_update(rtw_dev*,rtw_tx_pkt_info*,ieee80211_sta*,sk_buff*){}
-int rtw_hci_tx_write(rtw_dev*,rtw_tx_pkt_info*,sk_buff*){
+rtw_tx_pkt_info last{};
+void rtw_tx_pkt_info_update(rtw_dev*,rtw_tx_pkt_info *info,ieee80211_sta*,sk_buff *s){info->bmc=s->group;}
+int rtw_hci_tx_write(rtw_dev*,rtw_tx_pkt_info *info,sk_buff*){
+ last=*info;
  ++writes;if(retCode)return retCode;
  ++pending;if(pending>maxPending)maxPending=pending;return 0;}
 void rtw_hci_tx_kick_off(rtw_dev*){++kicks;pending=0;}
@@ -82,6 +87,12 @@ submit += 'bool RTW88IEEE80211::submitAWDL(sk_buff *skb,mbuf_t m){\n' + awdl_tai
 post = r'''
 int main(){
  Ops ops{normalTx};rtw_dev dev;ieee80211_hw hw{&dev,&ops};RTW88IEEE80211 b;b._hw=&hw;
+ sk_buff awdl; awdl.awdl_rate_mbps=24; b.submitAWDL(&awdl,nullptr);
+ assert(last.rate==DESC_RATE24M && last.rate_id==RTW_RATEID_G && last.use_rate && !last.dis_rate_fallback);
+ awdl.group=true; b.submitAWDL(&awdl,nullptr); assert(!last.use_rate);
+ awdl.group=false; dev.chip->id=2; b.submitAWDL(&awdl,nullptr); assert(!last.use_rate);
+ dev.chip->id=RTW_CHIP_TYPE_8821C; ieee80211_sta sta;
+ rtw88_tx_batch_write(&hw,&sta,&awdl,true); assert(!last.use_rate);
  // Batches of 1,31,32,33,64: final remainder always kicked; no timer.
  for(int count:{1,31,32,33,64}){
   int before=kicks;maxPending=0;

@@ -5990,7 +5990,7 @@ bool RTW88IEEE80211::txProbeRequest()
  *   802.11(24) | SNAP(00:17:f2, PID 0x0800) | AWDL data(8) | L3 payload
  * The Realtek tx core explicitly supports data frames with sta == nullptr,
  * selecting the vif MAC-ID and conservative 6 Mbps/20 MHz defaults. */
-bool RTW88IEEE80211::txAWDLDataFrame(mbuf_t m)
+bool RTW88IEEE80211::txAWDLDataFrame(mbuf_t m, uint8_t rateMbps)
 {
     if (!m || !_powered || !_awdlReceiveMode ||
         (_state != RTW88_STATE_IDLE && _state != RTW88_STATE_CONNECTED) ||
@@ -6074,6 +6074,7 @@ bool RTW88IEEE80211::txAWDLDataFrame(mbuf_t m)
     info->control.vif = _vif;
     info->control.sta = nullptr;
 
+    skb->awdl_rate_mbps = rateMbps;
     // rtw88's ops->tx callback cannot report a rejected PCI descriptor.
     const bool submitted = rtw88_tx_batch_write(_hw, nullptr, skb, true) == 0;
     mbuf_freem(m);

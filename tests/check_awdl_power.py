@@ -79,6 +79,7 @@ struct RTW88AWDLManager {
  unsigned _appleControlMask=0, _syncChannelSequenceLength=0;
  static constexpr unsigned kAppleCtlVIF=1;
  uint64_t _vifEnabledUS=0, _lastAppleControlUS=0;
+ struct { RTW88AWDL::PeerDataRate rate; } _peers[2];
  EVENT_FIELDS
  RTW88AWDL::Action _action;
  RTW88AWDL::Clock _clock;
