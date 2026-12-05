@@ -1,6 +1,6 @@
 /* Modified by X1REN41L on 2026-10-02 for AirPortRTW 1.0.0; see the repository NOTICE.md. */
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
- * AirPortRTW 2.0.0-beta.27 — Ventura IO80211 AWDL/P2P TX handoff.
+ * AirPortRTW 2.0.0-beta.29 — Ventura IO80211 AWDL/P2P TX handoff.
  *
  * This file deliberately implements only payload ABIs present in the pinned
  * kernel SDK. Verified Ventura payload ABIs are handled explicitly. Unknown AWDL/P2P
@@ -427,6 +427,18 @@ SInt32 AirPortRTW::handleAWDLVirtualRequest(UInt request_type, int request_numbe
 
     /* Common control-plane selectors describe the same physical radio. */
     switch (request_number) {
+    case APPLE80211_IOC_HW_SUPPORTED_CHANNELS: {
+        if (set || role != APPLE80211_VIF_AWDL) return kIOReturnUnsupported;
+        if (!data) return kIOReturnBadArgument;
+        if (!_ieee80211) return kIOReturnNotReady;
+        // The Legacy family marshals this GET before calling the VIF handler.
+        const auto result = handleRequestHW_SUPPORTED_CHANNELS(false, data);
+        if (result == kIOReturnSuccess) {
+            const auto *channels = static_cast<const apple80211_sup_channel_data *>(data);
+            setProperty("AWDL_HW_SUPPORTED_CHANNEL_COUNT", uint64_t(channels->num_channels), 32);
+        }
+        return result;
+    }
     case APPLE80211_IOC_CARD_CAPABILITIES:
     case APPLE80211_IOC_POWER:
     case APPLE80211_IOC_SUPPORTED_CHANNELS:

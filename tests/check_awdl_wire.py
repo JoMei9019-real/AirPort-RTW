@@ -63,6 +63,54 @@ int main() {
     assert(msdu == wrapped + 8 && msduLength == 20); // excludes two padding bytes
     assert(dataPayload(msdu, msduLength, type) && type == 0x86dd);
 
+    // Mixed direct/wrapped subframes, including padding outside the inner
+    // length. Deliver only after the entire aggregate has been validated.
+    uint8_t aggregate[76] = {};
+    uint8_t local[6] = {2,1,2,3,4,5};
+    memcpy(aggregate, local, 6);
+    aggregate[13] = 20;
+    memcpy(aggregate + 14, envelope, sizeof(envelope));
+    memset(aggregate + 30, 0x11, 4);
+    aggregate[36] = 0x33; // multicast second subframe
+    aggregate[49] = 26;
+    memcpy(aggregate + 50, wrapped, 26);
+    unsigned delivered = 0;
+    auto deliver = [&](const uint8_t *, const uint8_t *, uint16_t t,
+                       const uint8_t *payload, size_t length) {
+        assert(t == 0x86dd);
+        if (!delivered) { assert(length == 4 && payload[0] == 0x11); }
+        else { assert(length == 2 && payload == aggregate + 74); }
+        ++delivered;
+    };
+    aggregate[57] = 18; // inner length: header + two payload bytes
+    assert(receiveAggregate(aggregate, sizeof(aggregate), local, deliver));
+    assert(delivered == 2);
+    for (size_t cut = 35; cut < sizeof(aggregate); ++cut) {
+        delivered = 0;
+        assert(!receiveAggregate(aggregate, cut, local, deliver));
+        assert(delivered == 0);
+    }
+    aggregate[57] = 19; // exceeds the subframe's remaining bytes
+    delivered = 0;
+    assert(!receiveAggregate(aggregate, sizeof(aggregate), local, deliver));
+    assert(delivered == 0);
+    aggregate[57] = 18;
+    aggregate[0] = 4; // another host's unicast must not be injected
+    delivered = 1;
+    assert(receiveAggregate(aggregate, sizeof(aggregate), local, deliver));
+    assert(delivered == 2);
+
+    // A full 1500-byte network packet has a 1516-byte AWDL MSDU.
+    // Distinguish the wrapper length from EtherTypes at 0x0600, rather
+    // than truncating valid AWDL data at Ethernet's payload MTU.
+    uint8_t large[1544] = {0xaa,0xaa,3,0,0,0,0x05,0xec};
+    memcpy(large + 8, envelope, sizeof(envelope));
+    msdu = large; msduLength = sizeof(large);
+    assert(unwrapLengthPrefixedMSDU(msdu, msduLength) && msduLength == 1516);
+    large[6] = 6; large[7] = 0;
+    msdu = large; msduLength = sizeof(large);
+    assert(!unwrapLengthPrefixedMSDU(msdu, msduLength));
+
     Clock peerClock{};
     peerClock.epochUS = 1024;
     peerClock.periodTU = 16;

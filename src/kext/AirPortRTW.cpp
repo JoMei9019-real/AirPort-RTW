@@ -172,13 +172,13 @@ IOWorkLoop *AirPortRTW::getWorkLoop() const
 bool AirPortRTW::start(IOService *provider)
 {
     setProperty("PM_DEFERRED_RX_FIX", "1.0.2-beta.1");
-    setProperty("AWDL_BETA_BUILD", "2.0.0-beta.27");
+    setProperty("AWDL_BETA_BUILD", "2.0.0-beta.29");
     setProperty("STA_R10_TXQ_GATE", kOSBooleanTrue);
     setProperty("STA_R11_TXQ_STALL_GATE", kOSBooleanTrue);
     setProperty("STA_V19_DARWIN_ENOTSUP_FIX", kOSBooleanTrue);
     setProperty("STA_V20_POWERSAVE_PREFLIGHT_FIX", kOSBooleanTrue);
     IOLog("AirPortRTW: start\n");
-    setProperty("DriverBuild", "2.0.0-beta.27");
+    setProperty("DriverBuild", "2.0.0-beta.29");
     setProperty("RX_DEFER_MODE", "controller-workloop");
     _pciDev = OSDynamicCast(IOPCIDevice, provider);
     if (!_pciDev) {
@@ -371,7 +371,7 @@ bool AirPortRTW::start(IOService *provider)
     if(_btmTimer && _workLoop->addEventSource(_btmTimer)!=kIOReturnSuccess) {
         _btmTimer->release();_btmTimer=nullptr;
     }
-    IOLog("AirPortRTW: 2.0.0-beta.27 WPA3-Personal\n");
+    IOLog("AirPortRTW: 2.0.0-beta.29 WPA3-Personal\n");
     IOLog("AirPortRTW: device started successfully\n");
     return true;
 }
@@ -2800,7 +2800,7 @@ __attribute__((__noinline__)) SInt32 AirPortRTW::handleNativeRequest(
         if (request_number == APPLE80211_IOC_DRIVER_VERSION) {
             char label[sizeof(d->string)] = {};
             strlcpy(label, chip, sizeof(label));
-            strlcat(label, " (AirPortRTW 2.0.0-beta.27)", sizeof(label));
+            strlcat(label, " (AirPortRTW 2.0.0-beta.29)", sizeof(label));
             d->string_len = (uint16_t)strlcpy(d->string, label, sizeof(d->string));
         } else {
             d->string_len = (uint16_t)strlcpy(d->string, chip, sizeof(d->string));
@@ -3099,8 +3099,9 @@ __attribute__((__noinline__)) IOReturn AirPortRTW::handleRequestHW_SUPPORTED_CHA
         for (uint32_t i = 0; i < count; i++) {
             d->supported_channels[i].version = APPLE80211_VERSION;
             d->supported_channels[i].channel = channels[i].number;
-            d->supported_channels[i].flags = APPLE80211_C_FLAG_ACTIVE |
-                APPLE80211_C_FLAG_20MHZ |
+            d->supported_channels[i].flags = APPLE80211_C_FLAG_20MHZ |
+                (channels[i].passive ? 0 : APPLE80211_C_FLAG_ACTIVE) |
+                (channels[i].radar ? APPLE80211_C_FLAG_DFS : 0) |
                 (channels[i].number <= 14 ? APPLE80211_C_FLAG_2GHZ : APPLE80211_C_FLAG_5GHZ);
         }
         return kIOReturnSuccess;
