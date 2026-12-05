@@ -30,7 +30,8 @@ inline bool unwrapLengthPrefixedMSDU(const uint8_t *&p, size_t &length)
         return false;
     const size_t innerLength = (size_t(p[6]) << 8) | p[7];
     uint16_t etherType;
-    if (innerLength > length - 8 || !dataPayload(p + 8, innerLength, etherType))
+    if (innerLength >= 1536 || innerLength > length - 8 ||
+        !dataPayload(p + 8, innerLength, etherType))
         return false;
     p += 8;
     length = innerLength;
@@ -65,10 +66,15 @@ bool receiveAggregate(const uint8_t *p, size_t n, const uint8_t *local, Deliver 
             const uint8_t *sub = p + offset;
             const size_t length = size_t(sub[12]) << 8 | sub[13];
             uint16_t type = 0;
-            if (length > n - offset - 14 ||
-                !dataPayload(sub + 14, length, type)) return false;
+            if (length > n - offset - 14) return false;
+            const uint8_t *msdu = sub + 14;
+            size_t msduLength = length;
+            // The RFC 1042 length envelope belongs to the MSDU, so handle
+            // it inside each subframe as well as in standalone QoS data.
+            unwrapLengthPrefixedMSDU(msdu, msduLength);
+            if (!dataPayload(msdu, msduLength, type)) return false;
             if (pass && ((sub[0] & 1) || !memcmp(sub, local, 6)))
-                deliver(sub, sub + 6, type, sub + 30, length - 16);
+                deliver(sub, sub + 6, type, msdu + 16, msduLength - 16);
             offset += 14 + length;
             if (offset == n) break;
             const size_t padding = (4 - ((14 + length) & 3)) & 3;

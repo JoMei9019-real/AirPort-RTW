@@ -1078,11 +1078,16 @@ uint32_t RTW88AWDLManager::expirePublishedPeers(uint8_t *outMacs, uint32_t capac
     });
 }
 
-void RTW88AWDLManager::drainData(uint64_t now, const RTW88AWDL::Window &window)
+void RTW88AWDLManager::drainData(uint64_t now, const RTW88AWDL::Window &window, uint64_t budgetUS)
 {
+    const uint64_t startedUS = now;
     const unsigned count = _queueCount;
     unsigned submitted = 0;
     for (unsigned i = 0; i < count; ++i) {
+        // Management TX and earlier packets may have consumed this window.
+        // Expiration-only calls have no budget and must never submit data.
+        now = nowUS();
+        const bool inWindow = budgetUS && now >= startedUS && now - startedUS < budgetUS;
         Pending entry = _pending[_queueHead];
         _pending[_queueHead] = {};
         _queueHead = (_queueHead + 1) % 128;
@@ -1116,7 +1121,8 @@ void RTW88AWDLManager::drainData(uint64_t now, const RTW88AWDL::Window &window)
             }
         }
 
-        const bool radioReady = _backend->canTransmitAWDL();
+        const bool radioReady = inWindow && _backend->canTransmitAWDL() &&
+            _backend->currentRadioChannel() == window.channel;
         if (ready && submitted < 16 && radioReady) {
             ++_dataTxAttempts;
             if (_backend->txAWDLDataFrame(entry.packet, rateMbps)) {
@@ -1840,7 +1846,10 @@ bool RTW88AWDLManager::tick()
                 _backend->txRawManagementFrame(_txBuffer, _airTemplateLength)) ++_actionTx;
             _nextActionUS = now + uint64_t(txAction.afPeriod) * 1024;
         }
-        drainData(now, after);
+        const uint64_t dataBudgetUS = offChannelWanted
+            ? (commonUS - after.elapsedUS - guardUS)
+            : (after.remainingUS - guardUS);
+        drainData(now, after, dataBudgetUS);
     } else {
         if (_actionQueueCount) {
             PendingAction &head = _pendingActions[_actionQueueHead];

@@ -144,7 +144,7 @@ private:
     uint32_t _dataRx = 0, _lastDataRxResult = 0;
     void arm(uint32_t milliseconds);
     void flushData();
-    void drainData(uint64_t now, const RTW88AWDL::Window &window);
+    void drainData(uint64_t now, const RTW88AWDL::Window &window, uint64_t budgetUS = 0);
     static uint64_t nowUS();
     IOTimerEventSource *_timer = nullptr;
     bool _timerAttached = false;
