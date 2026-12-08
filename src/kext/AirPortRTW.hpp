@@ -27,6 +27,7 @@
 #include <kern/thread.h>
 
 #include "RTW88IEEE80211.hpp"   /* for RTW88EventDelegate, RTW88BSS, RTW88State */
+#include "RTW88DMAIndex.hpp"      /* O(1) DMA lookup + bounce-buffer pool */
 #include "RTW88AssocWire.hpp"
 #include "RTW88UserClient.hpp"  /* for struct RTW88StateResult */
 #include "RTW88AWDLManager.hpp"
@@ -385,7 +386,7 @@ private:
     bool setupInterrupt();
     bool failStart(IOService *provider, const char *reason);
     void teardown();
-    void releaseDMAEntries();
+    void releaseDMAEntries(bool includeLive);
     void handleInterrupt(IOInterruptEventSource *src, int count);
 
     /* RTW88HwOps -- acceso real a hardware, antes simulado con nullptr */
@@ -398,6 +399,10 @@ private:
     int    pciFindCapability(int cap) override;
     volatile void *mmioBase() const override { return _mmioBase; }
     void  *allocCoherent(size_t size, IOPhysicalAddress *phys) override;
+    void  *allocBounce(size_t size, IOPhysicalAddress *phys, void *orig_va) override;
+    RTW88DMAEntry *allocDMAEntry(size_t size, unsigned cls);
+    void  *publishDMAEntry(RTW88DMAEntry *entry, IOPhysicalAddress *phys);
+    void   retireDMAEntry(RTW88DMAEntry *e);
     void   freeCoherent(size_t size, void *virt, IOPhysicalAddress phys) override;
     void   freeCoherentByPhys(IOPhysicalAddress phys) override;
     void   setBounceOrigVA(IOPhysicalAddress phys, void *orig_va) override;
@@ -408,7 +413,10 @@ private:
     IOReturn quiesceForSystemSleep();
     IOReturn restoreAfterSystemWake();
 
-    RTW88DMAEntry *_dmaList        = nullptr;
+    /* Live DMA entries (list + phys hash) and the idle bounce-buffer pool.
+     * Every access holds _dmaLock. */
+    RTW88DMA::Index<RTW88DMAEntry> _dma;
+    uint32_t       _bouncePoolHits = 0, _bouncePoolMisses = 0;
     IOSimpleLock  *_dmaLock        = nullptr;
     RTW88DMAEntry *_dmaPendingFree = nullptr;
     IOSimpleLock  *_pendingFreeLock = nullptr;
