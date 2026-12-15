@@ -2030,7 +2030,7 @@ void RTW88IEEE80211::processRxData(struct sk_buff *skb)
         uint8_t qosControl = skb->data[rtw88_qos_offset(infraFc)];
         if ((qosControl & 0x60) != 0x20) {   /* ack policy != NoAck */
             uint8_t tid = (uint8_t)(qosControl & 0x0f);
-            if (tid < kRxBaNumTid && _rxBa[tid] && _rxBa[tid]->active) {
+            if (tid < kRxBaNumTid) {
                 uint16_t sn = (uint16_t)
                     ((le16_to_cpu(hdr->seq_ctrl) & 0xFFF0) >> 4);
                 rxReorderInput(tid, skb, sn);   /* takes ownership of skb */
@@ -2319,119 +2319,138 @@ void RTW88IEEE80211::rxBaTeardownAll()
      * every TID inactive/empty and does nothing). */
 }
 
+static uint64_t reorderNowNs()
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+/* Under _rxBaLock, advance through count positions (including holes), then
+ * release any contiguous run. At entry the window contains at most 63 frames
+ * because its head is missing. Even with the incoming frame, out[64] fits. */
+void RTW88IEEE80211::rxReorderAdvance(RxReorder *r, uint16_t count, uint64_t nowNs,
+                                     struct sk_buff **out, uint32_t &nout)
+{
+    uint32_t skipped = 0;
+    uint64_t maxWaitMs = 0;
+    while (r->stored) {
+        const uint16_t idx = r->headSn % kRxBaMaxBuf;
+        if (r->buf[idx]) {
+            out[nout++] = r->buf[idx];
+            r->buf[idx] = nullptr;
+            --r->stored;
+            const uint64_t waitMs = (nowNs - r->arrivalNs[idx]) / 1000000ULL;
+            if (waitMs > maxWaitMs) maxWaitMs = waitMs;
+        } else if (count) {
+            ++skipped;
+        } else {
+            break;
+        }
+        r->headSn = (r->headSn + 1) & 0xfff;
+        if (count) --count;
+    }
+    // A large forward jump need not iterate over the empty tail.
+    r->headSn = (r->headSn + count) & 0xfff;
+    if (skipped || count)
+        __atomic_add_fetch(&_reorderStats[ReorderSkipped], skipped + count, __ATOMIC_RELAXED);
+    if (maxWaitMs > reorderStat(ReorderMaxWaitMs))
+        __atomic_store_n(&_reorderStats[ReorderMaxWaitMs], maxWaitMs, __ATOMIC_RELAXED);
+}
+
 void RTW88IEEE80211::rxReorderInput(uint8_t tid, struct sk_buff *skb, uint16_t sn)
 {
     struct sk_buff *out[kRxBaMaxBuf];
     uint32_t nout = 0;
-    bool needTimer = false;
-
     IOLockLock(_rxBaLock);
     RxReorder *r = _rxBa[tid];
-    if (!r || !r->active) {            /* torn down between dispatch and here */
+    if (!r || !r->active) {
         IOLockUnlock(_rxBaLock);
         deliverDataFrame(skb);
         return;
     }
-
-    uint16_t rel = (uint16_t)((sn - r->headSn) & 0xFFF);
-    if (rel >= 2048) {                 /* before the window: stale / duplicate */
+    const uint16_t rel = (sn - r->headSn) & 0xfff;
+    if (!rel && !r->stored) {
+        // The common in-order case needs neither a clock read nor a timer.
+        r->headSn = (sn + 1) & 0xfff;
         IOLockUnlock(_rxBaLock);
+        deliverDataFrame(skb);
+        return;
+    }
+    const uint16_t idx = sn % kRxBaMaxBuf;
+    if (rel >= 2048 || (rel < r->bufSize && r->buf[idx])) {
+        IOLockUnlock(_rxBaLock);
+        const ReorderStat stat = rel >= 2048 ? ReorderLate : ReorderDuplicate;
+        __atomic_add_fetch(&_reorderStats[stat], 1, __ATOMIC_RELAXED);
         kfree_skb(skb);
         return;
     }
 
-    if (rel >= r->bufSize) {
-        /* sn is ahead of the window — slide the window up, releasing buffered
-         * frames that fall out the bottom (in order; missing ones are lost). */
-        uint16_t newHead = (uint16_t)((sn + 1 - r->bufSize) & 0xFFF);
-        while (((newHead - r->headSn) & 0xFFF) != 0 &&
-               ((newHead - r->headSn) & 0xFFF) < 2048 && nout < kRxBaMaxBuf) {
-            uint16_t hidx = r->headSn % kRxBaMaxBuf;
-            if (r->buf[hidx]) {
-                out[nout++] = r->buf[hidx];
-                r->buf[hidx] = nullptr;
-                r->stored--;
-            }
-            r->headSn = (uint16_t)((r->headSn + 1) & 0xFFF);
-        }
-    }
-
-    uint16_t idx = sn % kRxBaMaxBuf;
-    if (r->buf[idx]) {                 /* duplicate within the window */
-        kfree_skb(skb);
-    } else {
-        r->buf[idx] = skb;
-        r->stored++;
-    }
-
-    /* Release the in-order run starting at head. */
-    while (r->stored > 0 && nout < kRxBaMaxBuf) {
-        uint16_t hidx = r->headSn % kRxBaMaxBuf;
-        if (!r->buf[hidx]) break;
-        out[nout++] = r->buf[hidx];
-        r->buf[hidx] = nullptr;
-        r->stored--;
-        r->headSn = (uint16_t)((r->headSn + 1) & 0xFFF);
-    }
-    needTimer = (r->stored > 0);
+    const uint64_t nowNs = reorderNowNs();
+    if (rel >= r->bufSize)
+        rxReorderAdvance(r, rel + 1 - r->bufSize, nowNs, out, nout);
+    r->buf[idx] = skb;
+    r->arrivalNs[idx] = nowNs;
+    ++r->stored;
+    if (r->headSn == sn)
+        rxReorderAdvance(r, 0, nowNs, out, nout);
+    else
+        __atomic_add_fetch(&_reorderStats[ReorderBuffered], 1, __ATOMIC_RELAXED);
+    const bool waiting = r->stored != 0;
     IOLockUnlock(_rxBaLock);
 
-    for (uint32_t i = 0; i < nout; i++)
+    if (waiting && !_reorderTimerArmed)
+        rxReorderArmTimer(nowNs + kReorderTimeoutMs * 1000000ULL);
+    for (uint32_t i = 0; i < nout; ++i)
         deliverDataFrame(out[i]);
-
-    if (needTimer)
-        rxReorderArmTimer();
 }
 
-void RTW88IEEE80211::rxReorderArmTimer()
+void RTW88IEEE80211::rxReorderArmTimer(uint64_t deadlineNs)
 {
-    /* Preserve the outstanding deadline. Re-arming on every incoming frame
-     * can starve delivery indefinitely while a sequence-number hole exists.
-     * Both callers and the callback execute on the RX workloop. */
-    if (_reorderTimer && !_reorderTimerArmed) {
-        _reorderTimerArmed = true;
-        _reorderTimer->setTimeoutMS(kReorderTimeoutMs);
-    }
+    if (!_reorderTimer || _reorderTimerArmed) return;
+    const uint64_t nowNs = reorderNowNs();
+    const uint64_t remaining = deadlineNs > nowNs ? deadlineNs - nowNs : 1;
+    _reorderTimerArmed = true;
+    _reorderTimer->setTimeoutMS((uint32_t)((remaining + 999999ULL) / 1000000ULL));
 }
 
-/* Timer: a hole has persisted past the reorder timeout (the missing frame is
- * not coming).  Force progress by releasing past the first hole on each TID. */
+/* The shared timer may belong to a gap that has already closed. Only cross
+ * holes up to the furthest expired slot in sequence order. A younger frame
+ * before that slot must also be delivered, while later gaps keep their age. */
 void RTW88IEEE80211::rxReorderFlushStale()
 {
     struct sk_buff *out[kRxBaMaxBuf];
-    uint32_t nout = 0;
-    bool again = false;
-
-    IOLockLock(_rxBaLock);
-    for (uint8_t tid = 0; tid < kRxBaNumTid; tid++) {
+    uint64_t nextNs = 0;
+    for (uint8_t tid = 0; tid < kRxBaNumTid; ++tid) {
+        uint32_t nout = 0;
+        IOLockLock(_rxBaLock);
         RxReorder *r = _rxBa[tid];
-        if (!r || !r->active || r->stored == 0) continue;
-
-        /* Skip leading holes (lost frames), then release the next run. */
-        uint32_t guard = 0;
-        while (r->stored > 0 && guard < 4096) {
-            uint16_t hidx = r->headSn % kRxBaMaxBuf;
-            if (r->buf[hidx]) break;
-            r->headSn = (uint16_t)((r->headSn + 1) & 0xFFF);
-            guard++;
+        if (r && r->active && r->stored) {
+            const uint64_t nowNs = reorderNowNs();
+            const uint64_t timeoutNs = kReorderTimeoutMs * 1000000ULL;
+            uint16_t through = 0;
+            for (uint16_t pos = 0; pos < r->bufSize; ++pos) {
+                const uint16_t idx = (r->headSn + pos) % kRxBaMaxBuf;
+                if (r->buf[idx] && nowNs - r->arrivalNs[idx] >= timeoutNs)
+                    through = pos + 1;
+            }
+            if (through) {
+                __atomic_add_fetch(&_reorderStats[ReorderTimeouts], 1, __ATOMIC_RELAXED);
+                rxReorderAdvance(r, through, nowNs, out, nout);
+            }
+            if (r->stored) {
+                for (uint16_t idx = 0; idx < kRxBaMaxBuf; ++idx) {
+                    if (!r->buf[idx]) continue;
+                    const uint64_t deadline = r->arrivalNs[idx] + timeoutNs;
+                    if (!nextNs || deadline < nextNs) nextNs = deadline;
+                }
+            }
         }
-        while (r->stored > 0 && nout < kRxBaMaxBuf) {
-            uint16_t hidx = r->headSn % kRxBaMaxBuf;
-            if (!r->buf[hidx]) break;
-            out[nout++] = r->buf[hidx];
-            r->buf[hidx] = nullptr;
-            r->stored--;
-            r->headSn = (uint16_t)((r->headSn + 1) & 0xFFF);
-        }
-        if (r->stored > 0) again = true;
+        IOLockUnlock(_rxBaLock);
+        for (uint32_t i = 0; i < nout; ++i)
+            deliverDataFrame(out[i]);
     }
-    IOLockUnlock(_rxBaLock);
-
-    for (uint32_t i = 0; i < nout; i++)
-        deliverDataFrame(out[i]);
-
-    if (again)
-        rxReorderArmTimer();
+    if (nextNs) rxReorderArmTimer(nextNs);
 }
 
 void RTW88IEEE80211::reorderTimerFired(OSObject *owner, IOTimerEventSource *)
@@ -5593,7 +5612,7 @@ void RTW88IEEE80211::copyRoamDiagnostics(char *out,uint32_t capacity,uint64_t no
         (unsigned long long)_queueTrace.stallDelta,_queueTrace.queued,_queueTrace.state);
     static const char *const txNames[]={"stall_power","stall_scan","stall_awdl","stall_ring","drop_offline","drop_keys","drop_encap",
         "submitted","start_calls","gate_awdl_checks","gate_scan_checks","gate_ring_checks","gate_depth_checks","queue_resumes",
-        "ring_full","drop_dma_map","drop_hci"};
+        "ring_full","drop_dma_map","drop_hci","stall_recovered"};
     static_assert(sizeof(txNames)/sizeof(txNames[0])==RTW88Lifecycle::TxEvents,"TX counter names");
     for(unsigned i=0;i<RTW88Lifecycle::TxEvents;++i)
         ROAM_APPEND("tx_%s=%u\n",txNames[i],__atomic_load_n(&_queueTrace.events[i],__ATOMIC_RELAXED));

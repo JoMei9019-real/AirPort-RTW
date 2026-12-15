@@ -291,6 +291,7 @@ private:
     volatile bool _txGated = false;
     uint32_t _txGateCount = 0;
     bool txGateWanted();
+    bool txResumeReady();
     bool releaseTxStall();
 
     /* 2.0.0: explicit IOKit power-management state.  A hibernation resume
@@ -407,6 +408,7 @@ private:
     void   freeCoherentByPhys(IOPhysicalAddress phys) override;
     void   setBounceOrigVA(IOPhysicalAddress phys, void *orig_va) override;
     void   syncBounceForCpu(IOPhysicalAddress dma, size_t size) override;
+    size_t syncRxBounceForCpu(IOPhysicalAddress dma, size_t capacity, size_t desc) override;
     void   resumeTxIfStalled() override;
     void   scanTxReady() override;
     void   drainPendingFree();

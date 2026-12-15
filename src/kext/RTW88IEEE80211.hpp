@@ -99,6 +99,10 @@ public:
     virtual void   freeCoherentByPhys(IOPhysicalAddress phys) = 0;
     virtual void   setBounceOrigVA(IOPhysicalAddress phys, void *orig_va) = 0;
     virtual void   syncBounceForCpu(IOPhysicalAddress dma, size_t size) = 0;
+    virtual size_t syncRxBounceForCpu(IOPhysicalAddress dma, size_t capacity, size_t) {
+        syncBounceForCpu(dma, capacity);
+        return capacity;
+    }
     /* Per-packet bounce buffer for dma_map_single(). The default keeps the old
      * behaviour (fresh coherent allocation); AirPortRTW overrides it with a
      * pooled, O(1) implementation. */
@@ -309,6 +313,13 @@ public:
     uint8_t   txNSS() const;
     uint8_t channelWidthMHz() const { return _connChanWidth; }
     bool txAggregationActive() const { return _txBaActive; }
+    enum ReorderStat : unsigned {
+        ReorderBuffered, ReorderLate, ReorderDuplicate, ReorderTimeouts,
+        ReorderSkipped, ReorderMaxWaitMs, ReorderStats
+    };
+    uint64_t reorderStat(ReorderStat stat) const {
+        return __atomic_load_n(&_reorderStats[stat], __ATOMIC_RELAXED);
+    }
     uint64_t rxQoSHtControlFrames() const {
         return __atomic_load_n(&_rxQoSHtControlFrames, __ATOMIC_RELAXED);
     }
@@ -445,7 +456,7 @@ private:
     void      rxBaTeardown(uint8_t tid);
     void      rxBaTeardownAll();
     void      rxReorderInput(uint8_t tid, struct sk_buff *skb, uint16_t sn);
-    void      rxReorderArmTimer();
+    void      rxReorderArmTimer(uint64_t deadlineNs);
     void      rxReorderFlushStale();
     static void reorderTimerFired(OSObject *owner, IOTimerEventSource *t);
 
@@ -619,8 +630,8 @@ private:
     uint16_t _baBufSize  = 64;     /* advertised BlockAck buffer/window size   */
 
     /* RX A-MPDU reorder buffer — one per TID with an active downlink BA.
-     * Touched from the RX workloop (frame input) and the IEEE80211 workloop
-     * (flush timer, disconnect teardown), so guarded by _rxBaLock.  Frames are
+     * Frame input and the timer share the RX workloop. BA setup and teardown
+     * can run concurrently, so guard the entire lookup with _rxBaLock. Frames are
      * always delivered with the lock dropped to avoid holding it across the
      * network-stack input path. */
     static const uint16_t kRxBaMaxBuf   = 64;
@@ -631,8 +642,12 @@ private:
         uint16_t  headSn;          /* next expected SN (12-bit, mod 4096) */
         uint16_t  bufSize;         /* reorder window size */
         uint32_t  stored;          /* frames currently buffered */
-        struct sk_buff *buf[kRxBaMaxBuf];   /* indexed by SN % bufSize */
+        struct sk_buff *buf[kRxBaMaxBuf];   /* indexed by SN % kRxBaMaxBuf */
+        uint64_t arrivalNs[kRxBaMaxBuf];   /* valid only for occupied slots */
     };
+    void rxReorderAdvance(RxReorder *r, uint16_t count, uint64_t nowNs,
+                          struct sk_buff **out, uint32_t &nout);
+    uint64_t _reorderStats[ReorderStats] = {};
     RxReorder *_rxBa[kRxBaNumTid] = {};
     IOLock    *_rxBaLock      = nullptr;
     IOTimerEventSource *_reorderTimer = nullptr;

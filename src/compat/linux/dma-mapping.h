@@ -32,6 +32,8 @@ struct rtw88_dma_alloc_ops {
                                        size_t size, int dir);
     void       (*sync_single_for_device)(struct device *dev, dma_addr_t addr,
                                           size_t size, int dir);
+    /* Return the readable prefix of a completed PCI RX slot, or zero. */
+    size_t     (*sync_rx_for_cpu)(dma_addr_t addr, size_t capacity, size_t desc);
 };
 
 extern struct rtw88_dma_alloc_ops *rtw88_dma_ops;
@@ -78,6 +80,15 @@ static inline void dma_sync_single_for_cpu(struct device *dev,
 {
     if (rtw88_dma_ops && rtw88_dma_ops->sync_single_for_cpu)
         rtw88_dma_ops->sync_single_for_cpu(dev, addr, size, dir);
+}
+
+static inline size_t rtw88_dma_sync_rx_for_cpu(struct device *dev, dma_addr_t addr,
+                                               size_t capacity, size_t desc)
+{
+    if (rtw88_dma_ops && rtw88_dma_ops->sync_rx_for_cpu)
+        return rtw88_dma_ops->sync_rx_for_cpu(addr, capacity, desc);
+    dma_sync_single_for_cpu(dev, addr, capacity, DMA_FROM_DEVICE);
+    return capacity;
 }
 
 static inline void dma_sync_single_for_device(struct device *dev,

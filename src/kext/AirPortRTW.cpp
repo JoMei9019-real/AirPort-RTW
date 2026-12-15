@@ -154,7 +154,7 @@ bool AirPortRTW::start(IOService *provider)
     setProperty("STA_V19_DARWIN_ENOTSUP_FIX", kOSBooleanTrue);
     setProperty("STA_V20_POWERSAVE_PREFLIGHT_FIX", kOSBooleanTrue);
     IOLog("AirPortRTW: start\n");
-    setProperty("DriverBuild", "1.3.1-beta.3");
+    setProperty("DriverBuild", "1.3.1-beta.4");
     setProperty("RX_DEFER_MODE", "controller-workloop");
     _pciDev = OSDynamicCast(IOPCIDevice, provider);
     if (!_pciDev) {
@@ -311,7 +311,7 @@ bool AirPortRTW::start(IOService *provider)
     /* IO80211Controller owns an IOOutputQueue too. Backpressure it before the
      * Realtek BE ring reaches -ENOSPC; otherwise rtw_tx() frees the skb and
      * macOS incorrectly believes the packet was transmitted. */
-    _txStalled = false;
+    __atomic_store_n(&_txStalled, false, __ATOMIC_SEQ_CST);
     rtw88_set_tx_resume_cb(rtw88_airport_tx_resume_trampoline);
     if (_intrSrc) _intrSrc->enable();
 
@@ -340,7 +340,7 @@ bool AirPortRTW::start(IOService *provider)
     if(_btmTimer && _workLoop->addEventSource(_btmTimer)!=kIOReturnSuccess) {
         _btmTimer->release();_btmTimer=nullptr;
     }
-    IOLog("AirPortRTW: 1.3.1-beta.3 WPA3-Personal\n");
+    IOLog("AirPortRTW: 1.3.1-beta.4 WPA3-Personal\n");
     IOLog("AirPortRTW: device started successfully\n");
     return true;
 }
@@ -351,6 +351,15 @@ void AirPortRTW::diagnosticsTimerFired(OSObject *owner, IOTimerEventSource *time
     if (!self || self->_shutdown || !self->_diagnosticsBuffer) return;
     self->_diagnosticsSamples++;
     if (self->_ieee80211) {
+        static const char *const reorderNames[] = {
+            "RX_REORDER_BUFFERED", "RX_REORDER_LATE_DROPS", "RX_REORDER_DUPLICATE_DROPS",
+            "RX_REORDER_TIMEOUTS", "RX_REORDER_SKIPPED", "RX_REORDER_MAX_WAIT_MS"
+        };
+        static_assert(sizeof(reorderNames) / sizeof(reorderNames[0]) == RTW88IEEE80211::ReorderStats,
+                      "RX reorder names must match counters");
+        for (unsigned i = 0; i < RTW88IEEE80211::ReorderStats; ++i)
+            self->setProperty(reorderNames[i], self->_ieee80211->reorderStat(
+                              (RTW88IEEE80211::ReorderStat)i), 64);
         self->setProperty("RX_QOS_HT_CONTROL_FRAMES", self->_ieee80211->rxQoSHtControlFrames(), 64);
         self->setProperty("TX_BATCH_DEFERRED_FRAMES", (uint64_t)self->_ieee80211->txBatchFrames(), 32);
         self->setProperty("TX_BATCH_FLUSHES", (uint64_t)self->_ieee80211->txBatchFlushes(), 32);
@@ -394,7 +403,7 @@ void AirPortRTW::diagnosticsTimerFired(OSObject *owner, IOTimerEventSource *time
         unsigned state = self->_ieee80211->rawState();
         bool visible = self->_ieee80211->associatedVisible();
         bool agg = self->_ieee80211->txAggregationActive();
-        bool stalled = self->_txStalled;
+        bool stalled = __atomic_load_n(&self->_txStalled, __ATOMIC_SEQ_CST);
         /* An idle periodic sample carries no new information; write it to
          * the ring only on change, TX backlog or stall, or once a minute,
          * so events (handshakes, disconnects) stay in the 32 KiB ring. */
@@ -412,6 +421,19 @@ void AirPortRTW::diagnosticsTimerFired(OSObject *owner, IOTimerEventSource *time
         const uint64_t reclaimed = __atomic_load_n(&self->_compatPciDev->be_reclaimed, __ATOMIC_RELAXED);
         self->setProperty("TX_BE_POSTED", posted, 64);
         self->setProperty("TX_BE_RECLAIMED", reclaimed, 64);
+        self->setProperty("DMA_RX_BYTES_COPIED", __atomic_load_n(&self->_compatPciDev->rx_bytes_copied, __ATOMIC_RELAXED), 64);
+        self->setProperty("DMA_RX_BYTES_SAVED", __atomic_load_n(&self->_compatPciDev->rx_bytes_saved, __ATOMIC_RELAXED), 64);
+        self->setProperty("DMA_RX_SYNC_DROPS", __atomic_load_n(&self->_compatPciDev->rx_sync_drops, __ATOMIC_RELAXED), 64);
+        self->setProperty("RX_ALLOC_DROPS", __atomic_load_n(&self->_compatPciDev->rx_alloc_drops, __ATOMIC_RELAXED), 64);
+        self->setProperty("TX_STALL_RING", backend->txEventCount(RTW88Lifecycle::StallRing), 32);
+        self->setProperty("TX_STALL_RECOVERIES", backend->txEventCount(RTW88Lifecycle::StallRecovered), 32);
+        self->setProperty("TX_QUEUE_RESUMES", backend->txEventCount(RTW88Lifecycle::QueueResumes), 32);
+        self->setProperty("TX_GATE_RING_CHECKS", backend->txEventCount(RTW88Lifecycle::GateRingChecks), 32);
+        self->setProperty("TX_RING_FULL", ringFull, 32);
+        self->setProperty("TX_DROP_DMA_MAP", dmaDrops, 32);
+        self->setProperty("TX_DROP_HCI", hciDrops, 32);
+        self->setProperty("TX_DROP_ENCAP", backend->txEventCount(RTW88Lifecycle::DropEncap), 32);
+        self->setProperty("TX_BE_AVAIL", rtw88_be_tx_avail(), 32);
         uint32_t gates = self->_txGateCount;
         bool toRing = !self->_diagRingPrimed || stalled || backlog ||
                       state != self->_diagLastState || visible != self->_diagLastVisible ||
@@ -425,7 +447,14 @@ void AirPortRTW::diagnosticsTimerFired(OSObject *owner, IOTimerEventSource *time
             IONetworkData *d = q ? q->getStatisticsData() : nullptr;
             const IOOutputQueueStats *s = d && d->getSize() >= sizeof(IOOutputQueueStats) ?
                 (const IOOutputQueueStats *)d->getBuffer() : nullptr;
-            if(s)self->_ieee80211->sampleQueueTrace(nowNs/1000000ULL,s->dropCount,s->stallCount,q->getSize());
+            if (s) {
+                const uint32_t depth = q->getSize();
+                const uint64_t drops = s->dropCount, stalls = s->stallCount;
+                self->_ieee80211->sampleQueueTrace(nowNs / 1000000ULL, drops, stalls, depth);
+                self->setProperty("TX_QUEUE_DROPS", drops, 64);
+                self->setProperty("TX_QUEUE_STALLS", stalls, 64);
+                self->setProperty("TX_QUEUE_DEPTH", depth, 32);
+            }
         }
         if (toRing) {
             IOOutputQueue *oq = self->getOutputQueue();
@@ -825,6 +854,39 @@ void AirPortRTW::syncBounceForCpu(IOPhysicalAddress dma, size_t size)
     IOSimpleLockUnlock(_dmaLock);
 }
 
+/* Only for completed RTW88 PCI RX slots. Snapshot the descriptor once so
+ * both the copy bound and rx.c see the same little-endian W0. Keep the
+ * mapping pinned by _dmaLock until the last byte has been copied. */
+size_t AirPortRTW::syncRxBounceForCpu(IOPhysicalAddress dma, size_t capacity, size_t desc)
+{
+    size_t copied = 0;
+    IOSimpleLockLock(_dmaLock);
+    RTW88DMAEntry *e = _dma.findPhys((uint64_t)dma);
+    if (e && e->orig_va && e->virt && capacity <= e->size && desc <= capacity && desc >= 24) {
+        uint8_t *dst = (uint8_t *)e->orig_va;
+        const uint8_t *src = (const uint8_t *)e->virt;
+        if (desc != 24 || capacity < 256) {
+            // Preserve full sync on layouts outside the pinned RX contract.
+            copied = capacity;
+            memcpy(dst, src, copied);
+        } else {
+            memcpy(dst, src, desc);
+            /* RTW_RX_DESC_W0: packet bits 13:0, driver info 19:16 in
+             * units of eight bytes and alignment shift 25:24. */
+            const size_t payload = dst[0] | ((dst[1] & 0x3fU) << 8);
+            const size_t extra = (dst[2] & 15U) * 8U + (dst[3] & 3U);
+            if (payload + extra <= capacity - desc) {
+                copied = desc + extra + payload;
+                // Keep fixed-size PHY and MAC header reads valid for short frames.
+                if (copied < 256) copied = 256;
+                memcpy(dst + desc, src + desc, copied - desc);
+            }
+        }
+    }
+    IOSimpleLockUnlock(_dmaLock);
+    return copied;
+}
+
 void AirPortRTW::resumeTxIfStalled()
 {
     if (__atomic_load_n(&_shutdown, __ATOMIC_ACQUIRE) ||
@@ -848,14 +910,23 @@ void AirPortRTW::scanTxReady()
     resumeTxIfStalled();
 }
 
+bool AirPortRTW::txResumeReady()
+{
+    return !__atomic_load_n(&_shutdown, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&_pmTransition, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&_dmaStopped, __ATOMIC_ACQUIRE) &&
+           !(_awdlManager && _awdlManager->powerSuspended()) &&
+           _ieee80211 && _ieee80211->isPowered() &&
+           !_ieee80211->staTxBlockedByScan() && !_ieee80211->staTxBlockedByAWDL() &&
+           rtw88_be_tx_avail() >= kRTW88TxResumeAvail;
+}
+
 bool AirPortRTW::releaseTxStall()
 {
-    if (_ieee80211 && (_ieee80211->staTxBlockedByScan() || _ieee80211->staTxBlockedByAWDL()))
-        return false;
-    if (!_txStalled || rtw88_be_tx_avail() < kRTW88TxResumeAvail)
+    if (!__atomic_load_n(&_txStalled, __ATOMIC_SEQ_CST) || !txResumeReady() ||
+        !__atomic_exchange_n(&_txStalled, false, __ATOMIC_SEQ_CST))
         return false;
 
-    _txStalled = false;
     IOOutputQueue *q = getOutputQueue();
     if (q) {
         if(_ieee80211)_ieee80211->recordTxEvent(RTW88Lifecycle::QueueResumes);
@@ -929,7 +1000,7 @@ void AirPortRTW::teardown()
     }
     /* Stop asynchronous output-queue wakeups before interface teardown. */
     rtw88_set_tx_resume_cb(nullptr);
-    _txStalled = false;
+    __atomic_store_n(&_txStalled, false, __ATOMIC_SEQ_CST);
     (void)stopDMA();
     if (_intrSrc)
         _intrSrc->disable();
@@ -1053,7 +1124,7 @@ IOReturn AirPortRTW::quiesceForSystemSleep()
         _awdlManager->suspendForPowerTransition();
 
     _pmRadioWasPowered = _ieee80211 && _ieee80211->isPowered();
-    _txStalled = true;
+    __atomic_store_n(&_txStalled, true, __ATOMIC_SEQ_CST);
 
     IOReturn radioRet = kIOReturnSuccess;
     if (_ieee80211 && _pmRadioWasPowered)
@@ -1178,7 +1249,7 @@ out:
     __atomic_store_n(&_pmTransition, false, __ATOMIC_RELEASE);
 
     if (ret == kIOReturnSuccess) {
-        _txStalled = false;
+        __atomic_store_n(&_txStalled, false, __ATOMIC_SEQ_CST);
         if (_ieee80211->isPowered()) _ieee80211->wakeTrace("radio-ready");
         // Advertise the restored, unassociated radio only after the PM fence
         // is open. Never announce a reconnect opportunity for Wi-Fi left OFF.
@@ -1275,7 +1346,7 @@ IOReturn AirPortRTW::enable(IONetworkInterface *iface)
     if (ret != kIOReturnSuccess) {
         _ieee80211->powerOff();
     } else {
-        _txStalled = false;
+        __atomic_store_n(&_txStalled, false, __ATOMIC_SEQ_CST);
         IOOutputQueue *q = getOutputQueue();
         if (q) q->service(IOBasicOutputQueue::kServiceAsync);
         kickGatedOutput();
@@ -1293,7 +1364,7 @@ IOReturn AirPortRTW::disable(IONetworkInterface *iface)
      * on hardware that cannot reliably survive PCI D3hot with rtw88 state
      * retained. */
     IOReturn ret = super::disable(iface);
-    _txStalled = false;
+    __atomic_store_n(&_txStalled, false, __ATOMIC_SEQ_CST);
     IOReturn powerRet = kIOReturnSuccess;
     if (_ieee80211) powerRet = _ieee80211->cmdPowerOff();
     (void)setLinkStatus(kIONetworkLinkValid | kIONetworkLinkNoNetworkChange);
@@ -1412,7 +1483,7 @@ UInt32 AirPortRTW::outputPacket(mbuf_t m, void *param)
     if (__atomic_load_n(&_pmTransition, __ATOMIC_ACQUIRE) ||
         _pmPowerState == kRTW88PowerStateOff) {
         if (_ieee80211) _ieee80211->recordTxEvent(RTW88Lifecycle::StallPower);
-        _txStalled = true;
+        __atomic_store_n(&_txStalled, true, __ATOMIC_SEQ_CST);
         return kIOReturnOutputStall;
     }
     if (__atomic_load_n(&_dmaStopped, __ATOMIC_ACQUIRE) || !_ieee80211) {
@@ -1427,30 +1498,37 @@ UInt32 AirPortRTW::outputPacket(mbuf_t m, void *param)
     /* During a connected off-channel AWDL window the single PHY is not on
      * the AP channel. Backpressure en0 instead of transmitting AP traffic on
      * the peer-to-peer channel. */
-    if (_ieee80211->staTxBlockedByAWDL()) {
-        _ieee80211->recordTxEvent(RTW88Lifecycle::StallAWDL);
-        _txStalled = true;
-        return kIOReturnOutputStall;
-    }
-
-    if (_ieee80211->staTxBlockedByScan()) {
-        _ieee80211->recordTxEvent(RTW88Lifecycle::StallScan);
-        _txStalled = true;
+    const bool away = _ieee80211->staTxBlockedByAWDL();
+    if (away || _ieee80211->staTxBlockedByScan()) {
+        _ieee80211->recordTxEvent(away ?
+                                  RTW88Lifecycle::StallAWDL : RTW88Lifecycle::StallScan);
+        __atomic_store_n(&_txStalled, true, __ATOMIC_SEQ_CST);
+        resumeTxIfStalled(); // The return-to-home callback may already have run.
         return kIOReturnOutputStall;
     }
     const unsigned int avail = rtw88_be_tx_avail();
-    if (_txStalled || avail < kRTW88TxStallAvail) {
-        _ieee80211->recordTxEvent(RTW88Lifecycle::StallRing);
-        _txStalled = true;
-        /* Do not consume m. IOBasicOutputQueue retries this exact packet when
-         * resumeTxIfStalled() services the queue after descriptor reclamation. */
-        return kIOReturnOutputStall;
+    if (__atomic_load_n(&_txStalled, __ATOMIC_SEQ_CST) || avail < kRTW88TxStallAvail) {
+        /* Publish before rechecking. A reclaim between the initial ring read
+         * and this store could otherwise miss the only wakeup. No mbuf has
+         * reached the backend yet, so we can continue inline on recovery. */
+        __atomic_store_n(&_txStalled, true, __ATOMIC_SEQ_CST);
+        if (!txResumeReady()) {
+            _ieee80211->recordTxEvent(RTW88Lifecycle::StallRing);
+            return kIOReturnOutputStall;
+        }
+        __atomic_exchange_n(&_txStalled, false, __ATOMIC_SEQ_CST);
+        _ieee80211->recordTxEvent(RTW88Lifecycle::StallRecovered);
     }
 
     /* The stack already accounts output bytes on this interface; add the
      * packet count only, so netstat/Activity Monitor are not stuck at zero. */
     UInt32 ret = _ieee80211->outputPacket(m);
-    if(ret == kIOReturnOutputStall) {_txStalled=true;return ret;}
+    if (ret == kIOReturnOutputStall) {
+        /* The queue owns this retry. Never encapsulate the mbuf twice here. */
+        __atomic_store_n(&_txStalled, true, __ATOMIC_SEQ_CST);
+        resumeTxIfStalled();
+        return ret;
+    }
     ifnet_t ifp = _netif ? _netif->getIfnet() : nullptr;
     if (ifp)
         ifnet_stat_increment_out(ifp, ret == kIOReturnOutputSuccess ? 1 : 0, 0,
@@ -2745,7 +2823,7 @@ __attribute__((__noinline__)) SInt32 AirPortRTW::handleNativeRequest(
         if (request_number == APPLE80211_IOC_DRIVER_VERSION) {
             char label[sizeof(d->string)] = {};
             strlcpy(label, chip, sizeof(label));
-            strlcat(label, " (AirPortRTW 1.3.1-beta.3)", sizeof(label));
+            strlcat(label, " (AirPortRTW 1.3.1-beta.4)", sizeof(label));
             d->string_len = (uint16_t)strlcpy(d->string, label, sizeof(d->string));
         } else {
             d->string_len = (uint16_t)strlcpy(d->string, chip, sizeof(d->string));
@@ -3943,7 +4021,7 @@ void AirPortRTW::injectRxFrame(mbuf_t m)
      * alive. If a TX-completion interrupt was coalesced after the BE ring
      * drained, re-check the watermark here so the macOS output queue cannot
      * remain parked indefinitely. */
-    if (_txStalled)
+    if (__atomic_load_n(&_txStalled, __ATOMIC_SEQ_CST))
         resumeTxIfStalled();
 }
 

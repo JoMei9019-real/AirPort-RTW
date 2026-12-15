@@ -69,6 +69,10 @@ struct pci_dev {
     /* BE ring progress for this PCI device, across ring wraparound. */
     u64 be_posted;
     u64 be_reclaimed;
+    u64 rx_bytes_copied;
+    u64 rx_bytes_saved;
+    u64 rx_sync_drops;
+    u64 rx_alloc_drops;
 };
 
 /* PCI config space */

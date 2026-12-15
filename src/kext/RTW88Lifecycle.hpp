@@ -31,7 +31,7 @@ struct BtmOutcome {
 enum TxEvent : unsigned {
     StallPower,StallScan,StallAWDL,StallRing,DropOffline,DropKeys,DropEncap,
     Submitted,StartCalls,GateAWDLChecks,GateScanChecks,GateRingChecks,GateDepthChecks,QueueResumes,
-    RingFull,DropDmaMap,DropHci,TxEvents
+    RingFull,DropDmaMap,DropHci,StallRecovered,TxEvents
 };
 struct Queue {
     uint32_t events[TxEvents]={};

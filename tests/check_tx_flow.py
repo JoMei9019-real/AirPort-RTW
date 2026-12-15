@@ -40,6 +40,8 @@ struct RTW88IEEE80211 {
  struct {unsigned channel=116;} _targetBSS;
  Hw*_hw=nullptr;void*_vif=this;
  RTW88Lifecycle::Queue counters;
+ unsigned submits=0,rc=0;
+ UInt32 outputPacket(void*){++submits;return rc;}
  bool isPowered(){return _powered;}
  bool staTxBlockedByAWDL(){return _awdlOffChannel;}
  bool staTxBlockedByScan(){return scan;}
@@ -52,9 +54,19 @@ struct RTW88IEEE80211 {
  IOReturn setAWDLChannel(uint16_t);
  IOReturn configureAWDLHops(bool);
 };
-unsigned avail=255;unsigned rtw88_be_tx_avail(){return avail;}
+using mbuf_t=void*; using ifnet_t=void*;
+constexpr unsigned kIOReturnOutputSuccess=0,kIOReturnOutputStall=1,kIOReturnOutputDropped=2,kRTW88PowerStateOff=0;
+void mbuf_freem(mbuf_t){assert(false);}
+void ifnet_stat_increment_out(ifnet_t,int,int,int){}
+unsigned avail=255;
+void (*afterRead)()=nullptr;
+unsigned rtw88_be_tx_avail(){
+ unsigned snapshot=avail;
+ if(afterRead){auto callback=afterRead;afterRead=nullptr;callback();}
+ return snapshot;
+}
 bool preemption_enabled(){return true;}
-struct IONetworkInterface {unsigned signals=0;void signalOutputThread(){++signals;}};
+struct IONetworkInterface {ifnet_t getIfnet(){return this;}unsigned signals=0;void signalOutputThread(){++signals;}};
 struct IOBasicOutputQueue {static constexpr int kServiceAsync=1;};
 struct IOOutputQueue {unsigned size=0,services=0;unsigned getSize(){return size;}void service(int flag){assert(flag==1);++services;}};
 struct Manager {bool suspended=false;bool powerSuspended(){return suspended;}};
@@ -67,14 +79,19 @@ struct AirPortRTW:IO80211Controller {
  uint32_t _txGateCount=0;
  IOOutputQueue*getOutputQueue(){return &queue;}void drainPendingFree(){}
  IOReturn outputStartBatched(IONetworkInterface*,IOOptionBits);
+ UInt32 outputPacket(mbuf_t,void*);unsigned _pmPowerState=1;bool txResumeReady();
  bool txGateWanted();bool releaseTxStall();void kickGatedOutput();void resumeTxIfStalled();
 };
 '''
 methods=method(backend,'IOReturn RTW88IEEE80211::setAWDLChannel(')+method(backend,'IOReturn RTW88IEEE80211::configureAWDLHops(')+''.join(method(controller,s) for s in (
  'IOReturn AirPortRTW::outputStartBatched(', 'bool AirPortRTW::txGateWanted(',
+ 'bool AirPortRTW::txResumeReady(', 'UInt32 AirPortRTW::outputPacket(',
  'bool AirPortRTW::releaseTxStall(', 'void AirPortRTW::kickGatedOutput(',
  'void AirPortRTW::resumeTxIfStalled('))
 cases=r'''
+AirPortRTW *current;
+unsigned recovered;
+void complete(){avail=recovered;current->resumeTxIfStalled();}
 int main(){
  ieee80211_supported_band band;ieee80211_channel home{116,4,0,5580};Wiphy w{{&band}};Hw hw{&w,{{&home}}};
  RTW88IEEE80211 b;b._hw=&hw;ownership=&b._awdlOffChannel;
@@ -114,6 +131,27 @@ int main(){
  a._pmTransition=false;a.manager.suspended=true;a.resumeTxIfStalled();assert(a._txStalled);
  a.manager.suspended=false;a.resumeTxIfStalled();assert(!a._txStalled);
  assert(b.counters.events[RTW88Lifecycle::GateAWDLChecks]>=1&&b.counters.events[RTW88Lifecycle::QueueResumes]==2);
+ current=&a;
+ for(unsigned before=0;before<96;++before)for(recovered=before;recovered<=255;++recovered){
+   avail=before;afterRead=complete;
+   unsigned n=b.submits, services=a.queue.services;
+   auto result=a.outputPacket(&b,nullptr);
+   assert(!afterRead);
+   if(recovered>=160){
+     assert(result==kIOReturnOutputSuccess&&!a._txStalled&&b.submits==n+1);
+     assert(a.queue.services==services);
+   }else{
+     assert(result==kIOReturnOutputStall&&a._txStalled&&b.submits==n);
+     avail=160;a.resumeTxIfStalled();a.resumeTxIfStalled();
+     assert(!a._txStalled&&a.queue.services==services+1);
+   }
+ }
+ assert(b.counters.events[RTW88Lifecycle::StallRecovered]==96*96);
+ // Backend reports ENOSPC after the early check. Only the queue may retry it.
+ unsigned n=b.submits,services=a.queue.services;b.rc=kIOReturnOutputStall;
+ assert(a.outputPacket(&b,nullptr)==kIOReturnOutputStall);
+ assert(b.submits==n+1&&!a._txStalled&&a.queue.services==services+1);
+ puts("PASS: TX completion between ring read and stall publication; single-owner retries");
  puts("PASS: production AWDL early gate, retained backlog, asynchronous home/reclaim resume, hysteresis, PM fence and boot retune policy");
 }
 '''

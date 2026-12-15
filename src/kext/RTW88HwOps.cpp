@@ -129,6 +129,12 @@ static void compat_dma_sync_cpu(struct device *, dma_addr_t addr,
 
 static void compat_dma_sync_dev(struct device *, dma_addr_t, size_t, int) {}
 
+static size_t compat_dma_sync_rx_cpu(dma_addr_t addr, size_t capacity, size_t desc)
+{
+    return g_pci_dev_instance ?
+        g_pci_dev_instance->syncRxBounceForCpu((IOPhysicalAddress)addr, capacity, desc) : 0;
+}
+
 struct rtw88_dma_alloc_ops _dma_ops = {
     .alloc_coherent = compat_dma_alloc,
     .free_coherent = compat_dma_free,
@@ -136,4 +142,5 @@ struct rtw88_dma_alloc_ops _dma_ops = {
     .unmap_single = compat_dma_unmap,
     .sync_single_for_cpu = compat_dma_sync_cpu,
     .sync_single_for_device = compat_dma_sync_dev,
+    .sync_rx_for_cpu = compat_dma_sync_rx_cpu,
 };
