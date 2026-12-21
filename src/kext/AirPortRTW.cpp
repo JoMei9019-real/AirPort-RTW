@@ -267,7 +267,10 @@ bool AirPortRTW::start(IOService *provider)
     setProperty("AWDL_HOPS_DISABLED_BY_BOOT_ARG",noHopBootArg?kOSBooleanTrue:kOSBooleanFalse);
     setProperty("ROAM_SWITCH_ENABLED",switchEnabled?kOSBooleanTrue:kOSBooleanFalse);
 
-    rtw88_force_wifi_only();
+    /* Preserve the hardware eFuse btcoex setting: RTW88PCIDevice::start()
+     * already keeps it, but this call clears rtwdev->efuse.btcoex again and
+     * disables the Wi-Fi/Bluetooth coexistence handshake. */
+    /* rtw88_force_wifi_only(); */
 
     IOReturn probeRet = _ieee80211->start();
     if (probeRet != kIOReturnSuccess) {
