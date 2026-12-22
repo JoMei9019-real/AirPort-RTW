@@ -267,8 +267,6 @@ bool AirPortRTW::start(IOService *provider)
     setProperty("AWDL_HOPS_DISABLED_BY_BOOT_ARG",noHopBootArg?kOSBooleanTrue:kOSBooleanFalse);
     setProperty("ROAM_SWITCH_ENABLED",switchEnabled?kOSBooleanTrue:kOSBooleanFalse);
 
-    rtw88_force_wifi_only();
-
     IOReturn probeRet = _ieee80211->start();
     if (probeRet != kIOReturnSuccess) {
         IOLog("AirPortRTW: probe failed (0x%08x)\n", probeRet);

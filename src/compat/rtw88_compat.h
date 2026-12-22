@@ -189,10 +189,6 @@ void rtw88_debug_dump_tx_state(void);
 void rtw88_debug_dump_tx_state_to(int to_ring);
 int rtw88_be_tx_busy(void);
 
-/* Force-disable BT coexistence by clearing efuse.btcoex. Must be called
- * between rtw_pci_probe and the chip's start() op. See rtw88_compat.c. */
-void rtw88_force_wifi_only(void);
-
 /* Balance Wi-Fi priority after macOS-managed association success/failure. */
 void rtw88_coex_join_end(struct ieee80211_hw *hw, bool successful);
 
