@@ -290,6 +290,8 @@ private:
      * was stalled (BE ring nearly full) or the family BE queue was high. */
     volatile bool _txGated = false;
     uint32_t _txGateCount = 0;
+    uint32_t _txCapacityFailures = 0;
+    void configureTxQueue();
     bool txGateWanted();
     bool txResumeReady();
     bool releaseTxStall();

@@ -10,7 +10,7 @@ def method(source,signature):
  while depth:
   depth+=(source[end]=='{')-(source[end]=='}');end+=1
  return source[start:end]+'\n'
-constants='\n'.join(re.findall(r'^static constexpr (?:unsigned int|UInt32) kRTW88Tx\w+\s*=\s*\d+;',controller,re.M))
+constants=controller[controller.index('static constexpr unsigned int kRTW88TxStallAvail'):controller.index('/* APPLE80211_IOC_RATE reports')]
 pre=r'''
 #include "RTW88Lifecycle.hpp"
 #include "RTW88TxBatchScope.hpp"
@@ -68,7 +68,19 @@ unsigned rtw88_be_tx_avail(){
 bool preemption_enabled(){return true;}
 struct IONetworkInterface {ifnet_t getIfnet(){return this;}unsigned signals=0;void signalOutputThread(){++signals;}};
 struct IOBasicOutputQueue {static constexpr int kServiceAsync=1;};
-struct IOOutputQueue {unsigned size=0,services=0;unsigned getSize(){return size;}void service(int flag){assert(flag==1);++services;}};
+struct IOOutputQueue {
+ unsigned size=0,services=0,capacity=256,sets=0;
+ bool reject=false,clamp=false;
+ unsigned getSize(){return size;}
+ unsigned getCapacity(){return capacity;}
+ bool setCapacity(unsigned limit){
+   ++sets;
+   if(reject)return false;
+   capacity=clamp?256:limit;
+   return true;
+ }
+ void service(int flag){assert(flag==1);++services;}
+};
 struct Manager {bool suspended=false;bool powerSuspended(){return suspended;}};
 struct IO80211Controller {unsigned pulls=0;IOReturn outputStart(IONetworkInterface*,IOOptionBits){++pulls;return 0;}};
 #define super IO80211Controller
@@ -76,15 +88,21 @@ struct AirPortRTW:IO80211Controller {
  RTW88IEEE80211 *_ieee80211;Manager manager;Manager*_awdlManager=&manager;
  IONetworkInterface netif;IONetworkInterface *_netif=&netif;IOOutputQueue queue;
  bool _shutdown=false,_pmTransition=false,_dmaStopped=false,_txStalled=false,_txGated=false;
- uint32_t _txGateCount=0;
- IOOutputQueue*getOutputQueue(){return &queue;}void drainPendingFree(){}
+ uint32_t _txGateCount=0,_txCapacityFailures=0,reportedCapacity=0;
+ bool noQueue=false;
+ void configureTxQueue();
+ void setProperty(const char*key,uint32_t val,unsigned bits){
+   assert(bits==32);
+   if(!strcmp(key,"TX_QUEUE_CAPACITY"))reportedCapacity=val;
+ }
+ IOOutputQueue*getOutputQueue(){return noQueue?nullptr:&queue;}void drainPendingFree(){}
  IOReturn outputStartBatched(IONetworkInterface*,IOOptionBits);
  UInt32 outputPacket(mbuf_t,void*);unsigned _pmPowerState=1;bool txResumeReady();
  bool txGateWanted();bool releaseTxStall();void kickGatedOutput();void resumeTxIfStalled();
 };
 '''
 methods=method(backend,'IOReturn RTW88IEEE80211::setAWDLChannel(')+method(backend,'IOReturn RTW88IEEE80211::configureAWDLHops(')+''.join(method(controller,s) for s in (
- 'IOReturn AirPortRTW::outputStartBatched(', 'bool AirPortRTW::txGateWanted(',
+ 'void AirPortRTW::configureTxQueue(', 'IOReturn AirPortRTW::outputStartBatched(', 'bool AirPortRTW::txGateWanted(',
  'bool AirPortRTW::txResumeReady(', 'UInt32 AirPortRTW::outputPacket(',
  'bool AirPortRTW::releaseTxStall(', 'void AirPortRTW::kickGatedOutput(',
  'void AirPortRTW::resumeTxIfStalled('))
@@ -117,6 +135,18 @@ int main(){
  b.restoreOK=true;assert(b.configureAWDLHops(true)==0&&!b._awdlOffChannel&&b.parent.resumes==2);
  assert(b.configureAWDLHops(false)==0&&!b._awdlHopsDisabled);
  AirPortRTW a;a._ieee80211=&b;b._awdlOffChannel=true;
+ // The family may restore its default at enable or reassociation. Read
+ // back the live limit even when setCapacity() claims success.
+ a.noQueue=true;a.configureTxQueue();assert(!a.reportedCapacity&&!a.queue.sets);
+ a.noQueue=false;a.queue.size=47;a.configureTxQueue();a.configureTxQueue();
+ assert(a.queue.sets==1&&a.reportedCapacity==1024&&a.queue.size==47);
+ a.queue.capacity=2048;a.configureTxQueue();assert(a.queue.sets==1&&a.reportedCapacity==2048);
+ a.queue.capacity=256;a.queue.reject=true;a.configureTxQueue();
+ assert(a._txCapacityFailures==1&&a.reportedCapacity==256);
+ a.queue.reject=false;a.queue.clamp=true;a.configureTxQueue();
+ assert(a._txCapacityFailures==2&&a.reportedCapacity==256);
+ a.queue.clamp=false;a.configureTxQueue();assert(a.reportedCapacity==1024&&a.queue.size==47);
+ a.queue.size=0;
  assert(a.outputStartBatched(a._netif,0)==kIOReturnNoResources&&a.pulls==0&&a._txGated);
  a._txStalled=true;a.resumeTxIfStalled();assert(a.queue.services==0&&a.netif.signals==0);
  b._awdlOffChannel=false;a.resumeTxIfStalled();
@@ -126,36 +156,65 @@ int main(){
  a.queue.size=65;a.kickGatedOutput();assert(a.netif.signals==1);
  a.queue.size=64;a.kickGatedOutput();assert(a.netif.signals==2);
  avail=95;assert(a.outputStartBatched(a._netif,0)==kIOReturnNoResources&&a.pulls==1);
- a._txStalled=true;avail=159;a.resumeTxIfStalled();assert(a._txStalled);
- avail=160;a._pmTransition=true;a.resumeTxIfStalled();assert(a._txStalled);
+ a._txStalled=true;avail=127;a.resumeTxIfStalled();assert(a._txStalled);
+ avail=128;a._pmTransition=true;a.resumeTxIfStalled();assert(a._txStalled);
  a._pmTransition=false;a.manager.suspended=true;a.resumeTxIfStalled();assert(a._txStalled);
  a.manager.suspended=false;a.resumeTxIfStalled();assert(!a._txStalled);
+ assert(a._txGated&&a.netif.signals==2); // drain existing queue first
+ avail=159;a.resumeTxIfStalled();assert(a._txGated&&a.netif.signals==2);
+ avail=160;a.resumeTxIfStalled();a.resumeTxIfStalled();
+ assert(!a._txGated&&a.netif.signals==3);
+ // Every admitted pull must fit all four ACs without crossing the reserve.
+ for(unsigned slots=0;slots<256;slots++){
+   avail=slots;
+   unsigned pulls=a.pulls,signals=a.netif.signals;
+   auto rc=a.outputStartBatched(a._netif,0);
+   if(slots<160){
+     assert(rc==kIOReturnNoResources&&a.pulls==pulls&&a._txGated);
+     a.kickGatedOutput();assert(a.netif.signals==signals);
+     avail=160;a.kickGatedOutput();a.kickGatedOutput();
+     assert(a.netif.signals==signals+1&&!a._txGated);
+   }else{
+     assert(rc==0&&a.pulls==pulls+1&&!a._txGated);
+     for(unsigned pkt=0;pkt<4*kRTW88DataQueueDepth;++pkt){
+       assert(a.outputPacket(&b,nullptr)==kIOReturnOutputSuccess);--avail;
+     }
+     assert(avail>=96);
+   }
+ }
  assert(b.counters.events[RTW88Lifecycle::GateAWDLChecks]>=1&&b.counters.events[RTW88Lifecycle::QueueResumes]==2);
  current=&a;
+ // A reclaim between the initial gate check and publication must not park ifnet.
+ avail=159;recovered=160;afterRead=complete;
+ assert(a.outputStartBatched(a._netif,0)==0&&!a._txGated&&!afterRead);
  for(unsigned before=0;before<96;++before)for(recovered=before;recovered<=255;++recovered){
    avail=before;afterRead=complete;
    unsigned n=b.submits, services=a.queue.services;
    auto result=a.outputPacket(&b,nullptr);
    assert(!afterRead);
-   if(recovered>=160){
+   if(recovered>=128){
      assert(result==kIOReturnOutputSuccess&&!a._txStalled&&b.submits==n+1);
      assert(a.queue.services==services);
    }else{
      assert(result==kIOReturnOutputStall&&a._txStalled&&b.submits==n);
-     avail=160;a.resumeTxIfStalled();a.resumeTxIfStalled();
+     avail=128;a.resumeTxIfStalled();a.resumeTxIfStalled();
      assert(!a._txStalled&&a.queue.services==services+1);
    }
  }
- assert(b.counters.events[RTW88Lifecycle::StallRecovered]==96*96);
+ assert(b.counters.events[RTW88Lifecycle::StallRecovered]==96*128);
  // Backend reports ENOSPC after the early check. Only the queue may retry it.
  unsigned n=b.submits,services=a.queue.services;b.rc=kIOReturnOutputStall;
  assert(a.outputPacket(&b,nullptr)==kIOReturnOutputStall);
  assert(b.submits==n+1&&!a._txStalled&&a.queue.services==services+1);
+ puts("PASS: effective output capacity, bounded four-AC pulls and separate queue/pull wakeups");
  puts("PASS: TX completion between ring read and stall publication; single-owner retries");
  puts("PASS: production AWDL early gate, retained backlog, asynchronous home/reclaim resume, hysteresis, PM fence and boot retune policy");
 }
 '''
 assert controller.index('setAWDLHopsDisabled(true)')<controller.index('_ieee80211->start()')
+enable=method(controller,'IOReturn AirPortRTW::enable(')
+assert enable.index('super::enable(iface)') < enable.index('configureTxQueue();') < enable.index('q->service(')
+assert 'return kRTW88DataQueueDepth;' in method(controller,'UInt32 AirPortRTW::getDataQueueDepth(')
 control=method(controller,'IOReturn AirPortRTW::setProperties(')
 branch=control[control.index('} else if(request->operation==11'):control.index('} else if(request->operation!=5)')]
 assert branch.index('_diagnosticsInHardware,true')<branch.index('->configureAWDLHops(')<branch.index('_diagnosticsInHardware,false')
