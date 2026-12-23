@@ -62,6 +62,32 @@ ioreg -r -c AirPortRTW -l | grep DriverBuild
 
 For this release, the result should show `1.3.1`.
 
+## Bluetooth on macOS Tahoe 26.7.5
+
+If Bluetooth switches itself off after an update, see
+[Emilelu’s BlueToolFixup-Fix26 2.7.3 release](https://github.com/Emilelu/BlueToolFixup-Fix26/releases/tag/v2.7.3-fix26)
+and the [setup instructions](https://github.com/Emilelu/BlueToolFixup-Fix26#install).
+This optional Bluetooth kext is separate from AirPortRTW. If Bluetooth already
+works, keep your current setup.
+
+On one RTL8821CE system (Bluetooth USB ID `0bda:b00a`, macOS build `25G450`),
+Bluetooth worked again after `bluetoothExternalDongleFailed` changed from
+`01` to `00` with BlueToolFixup-Fix26 loaded. The effect of the kext
+change alone is unknown.
+
+Before changing anything, back up your EFI and check your current NVRAM values
+with these read-only commands.
+
+```sh
+nvram bluetoothExternalDongleFailed
+nvram bluetoothInternalControllerInfo
+```
+
+The [fork’s NVRAM guide](https://github.com/Emilelu/BlueToolFixup-Fix26#required-nvram-not-boot-arguments)
+specifies one zero byte for the first value and 14 zero bytes for the second.
+If you try the fork, extract `BlueToolFixup-kext.zip`, replace your existing
+`BlueToolFixup.kext` and keep a single entry after Lilu in OpenCore.
+
 ## Turn off automatic roaming
 
 Automatic roaming is enabled by default. To turn it off, add

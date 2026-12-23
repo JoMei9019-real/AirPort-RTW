@@ -18,6 +18,8 @@ Heavy uploads and downloads running together can still cause high latency and pa
 
 Back up your EFI, extract `AirPortRTW-1.3.1.zip`, replace `AirPortRTW.kext` in `EFI/OC/Kexts/` and restart. Keep your working Wi-Fi dependencies. The ZIP includes the kext and `BOOT-ARGS.txt`. [Installation guide](https://github.com/JoMei9019-real/AirPort-RTW/blob/v1.3.1/docs/INSTALLATION.md)
 
+If Bluetooth switches off on macOS Tahoe 26.7.5, see the [RTL8821CE Bluetooth notes](https://github.com/JoMei9019-real/AirPort-RTW/blob/v1.3.1/README.md#bluetooth-on-macos-tahoe-2675).
+
 ## Credits
 
 Thanks to [khhv4allmylife](https://github.com/khhv4allmylife) for the [DMA buffer and address lookup work](https://github.com/JoMei9019-real/AirPort-RTW/commit/5902ba3735a2b824d1b2ef162bea768ac59006cf), [Emilelu](https://github.com/JoMei9019-real/AirPort-RTW/pull/9) for flagging the Bluetooth coexistence override, and [arifianilhamnrr](https://github.com/arifianilhamnrr) for testing and sharing detailed Wi-Fi diagnostics.
