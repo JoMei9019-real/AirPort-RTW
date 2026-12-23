@@ -356,11 +356,11 @@ bool RTW88PCIDevice::start(IOService *provider)
         return false;
     }
 
-    /* Experimental Bluetooth coexistence support for the 1.3.0 beta.
+    /* Bluetooth coexistence.
      * Preserve the hardware eFuse btcoex setting, allowing the firmware
      * to arbitrate the shared Wi-Fi/Bluetooth RF resources. Monitor for
      * Wi-Fi TX starvation if the Bluetooth side is unresponsive. */
-    IOLog("rtw88: preserving hardware Bluetooth coexistence setting (1.3.0 beta)\n");
+    IOLog("rtw88: preserving hardware Bluetooth coexistence setting\n");
 
     /* Run the full probe now so the MAC address is populated before
      * the Ethernet interface is attached.  enable() will call

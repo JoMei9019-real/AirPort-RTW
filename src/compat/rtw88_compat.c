@@ -148,7 +148,7 @@ struct rtw88_usb_ops       *rtw88_usb_io_ops   = NULL;
  * chip-local thermal power tracking. Full DIG/RA needs valid station stats. */
 bool rtw88_disable_watchdog_work = true;
 
-/* Beta 4: the Linux watchdog is deliberately disabled for unsafe RF-DM
+/* The Linux watchdog is deliberately disabled for unsafe RF-DM
  * paths. Keep its BT coexistence maintenance separately scheduled. */
 static struct delayed_work g_coex_maintenance_work;
 static bool g_coex_maintenance_initialized = false;
@@ -1222,7 +1222,7 @@ static void rtw88_coex_maintenance_worker(struct work_struct *work)
             }
             uint32_t n = ++g_coex_maintenance_runs;
             if ((n % 15U) == 1U)
-                rtw88_candidate_log("rtw88: beta4 BT coex maintenance runs=%u\n", n);
+                rtw88_candidate_log("rtw88: BT coex maintenance runs=%u\n", n);
         }
         mutex_unlock(&rtwdev->mutex);
     }
@@ -1528,7 +1528,7 @@ void rtw88_sw_scan_complete(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
  * (mostly MMIO *writes*, safe), then writes the BSSID register.
  * The caller must populate hw->conf.chandef before calling.
  */
-/* Beta 2: macOS bypasses Linux's managed-station prepare_tx callback.
+/* macOS bypasses Linux's managed-station prepare_tx callback.
  * Coex scan notifications are already issued by the underlying rtw88 core.
  * Track the association-start notification so aborted joins can release
  * the firmware's temporary Wi-Fi priority. */
@@ -1544,7 +1544,7 @@ void rtw88_coex_join_end(struct ieee80211_hw *hw, bool successful)
         if (!successful && rtwdev->efuse.btcoex) {
             rtw_coex_connect_notify(rtwdev,
                 g_coex_join_5g ? COEX_ASSOCIATE_5G_FINISH : COEX_ASSOCIATE_FINISH);
-            rtw88_candidate_log("rtw88: coex beta2 aborted join 5g=%u\n",
+            rtw88_candidate_log("rtw88: coex aborted join 5g=%u\n",
                                 (unsigned)g_coex_join_5g);
         }
         g_coex_join_pending = false;
@@ -1571,7 +1571,7 @@ void rtw88_connect_hw_setup(struct ieee80211_hw *hw,
             is5g ? COEX_ASSOCIATE_5G_START : COEX_ASSOCIATE_START);
         g_coex_join_pending = true;
         g_coex_join_5g = is5g;
-        rtw88_candidate_log("rtw88: coex beta2 join start 5g=%u\n",
+        rtw88_candidate_log("rtw88: coex join start 5g=%u\n",
                             (unsigned)is5g);
     }
 

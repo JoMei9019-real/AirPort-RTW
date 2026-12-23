@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep the Bluetooth maintenance and artifact-only build contracts."""
+"""Keep the Bluetooth maintenance and stable release checks."""
 
 from pathlib import Path
 
@@ -19,7 +19,13 @@ assert "rtw88_coex_maintenance_worker" in compat
 assert "rtw88_coex_maintenance_start();" in iface
 stop = iface[iface.index("void RTW88IEEE80211::stop()"):]
 assert stop.index("rtw88_coex_maintenance_stop();") < stop.index("rtw_pci_remove(_pcidev)")
-assert "1.3.1-beta.5" in workflow
+assert "AirPortRTW-1.3.1.zip" in workflow
 assert "actions/upload-artifact@v4" in workflow
-assert "publish:" not in workflow
-print("PASS: isolated BT coexistence maintenance, drain before PCI teardown, artifact-only workflow")
+publish = workflow.split("\n  publish:", 1)[1]
+assert "needs: build" in publish
+assert "github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.head_commit.message == 'Release AirPort-RTW 1.3.1'" in publish
+assert "sha256sum -c AirPortRTW-1.3.1.zip.sha256" in publish
+assert "scripts/package-release.py --verify" in publish
+assert "gh release create v1.3.1 --draft" in publish
+assert publish.index("gh release upload v1.3.1") < publish.index("gh release edit v1.3.1 --draft=false")
+print("PASS: isolated BT coexistence maintenance, drain before PCI teardown, verified release from main")
