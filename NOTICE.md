@@ -13,6 +13,10 @@ AirPort-RTW is a derived work of GPL-2.0 licensed source:
 - the Linux kernel `rtw88` driver, dual licensed GPL-2.0 OR BSD-3-Clause
   (`driver/rtw88-stable/COPYING`).
 
+The DMA bounce-buffer pool, physical address index and host tests are adapted
+from khhv4allmylife's AirPort-RTW commit
+`5902ba3735a2b824d1b2ef162bea768ac59006cf`.
+
 Individual source files keep their SPDX license identifiers and copyright
 notices. Files changed for AirPort-RTW carry a "Modified by X1REN41L" line with
 the date; the full change history is in the Git log and `CHANGELOG.md`.

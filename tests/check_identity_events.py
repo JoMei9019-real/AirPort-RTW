@@ -45,6 +45,8 @@ struct AirPortRTW:IO80211Controller{
  bool _shutdown=false,_linkUp=false,_assocDoneReported=false,_staIdentityUp=false;unsigned _staIdentityEventPosts=0;
  Gate gate;Backend backend;Backend*_ieee80211=&backend;Interface interface;Interface*_netif=&interface;
  AirPortRTW(){gate.owner=this;interface.owner=this;}
+ unsigned capacityChecks=0;
+ void configureTxQueue(){assert(gate.held&&interface.up);++capacityChecks;}
  Gate*getCommandGate(){return &gate;}template<class...T>void setProperty(T...){}
  bool setLinkStatus(UInt32,const IONetworkMedium* =nullptr,UInt64=0,OSData* =nullptr);
  void postSTAIdentityChanged(bool);
@@ -60,6 +62,7 @@ void Interface::postMessage(unsigned event){
 cases = r'''
 int main(){
  AirPortRTW c;c.backend.visible=true;assert(c.setLinkStatus(3));
+ assert(c.capacityChecks==1);
  assert(c.interface.events==std::vector<unsigned>({9,2,3})&&c._staIdentityEventPosts==1);
  assert(c.setLinkStatus(3));assert(c.interface.events.size()==3); // duplicate key completion
  assert(c.setLinkStatus(3|kIONetworkLinkNoNetworkChange));assert(c.interface.events.size()==3);
@@ -68,6 +71,7 @@ int main(){
  assert(c.interface.events==std::vector<unsigned>({9,2,3,2,3})&&!c._assocDoneReported);
  assert(c.setLinkStatus(kIONetworkLinkValid));assert(c.interface.events.size()==5);
  c.backend.visible=true;assert(c.setLinkStatus(3));
+ assert(c.capacityChecks==3); // initial up, repeated up and reconnect
  assert(c.interface.events==std::vector<unsigned>({9,2,3,2,3,9,2,3})&&c._staIdentityEventPosts==3);
  c._shutdown=true;assert(!c.setLinkStatus(kIONetworkLinkValid)&&c.interface.events.size()==8);
  AirPortRTW absent;absent._netif=nullptr;assert(absent.setLinkStatus(2)&&absent.interface.events.empty());

@@ -1,13 +1,13 @@
-# AirPort-RTW 1.3.0
+# AirPort-RTW 1.3.1
 
 A Wi-Fi driver for supported Realtek PCIe cards on x86_64 Hackintosh systems.
 It works with the normal macOS Wi-Fi menu.
 
-**Latest release 1.3.0 adds Private Wi-Fi Address support and improves Wi-Fi reporting.**
+**Version 1.3.1 improves packet handling during large downloads and reuses memory buffers.**
 
-[Download 1.3.0](https://github.com/JoMei9019-real/AirPort-RTW/releases/tag/v1.3.0)
+[Download 1.3.1](https://github.com/JoMei9019-real/AirPort-RTW/releases/tag/v1.3.1)
 · [Installation guide](docs/INSTALLATION.md)
-· [Release notes](RELEASE_1_3_0.md)
+· [Release notes](RELEASE_1_3_1.md)
 
 ## What it does
 
@@ -41,8 +41,8 @@ guarantee compatibility with every laptop or EFI configuration.
 ## Install or update
 
 1. Back up your working EFI folder and keep a way to restore it.
-2. Download **AirPortRTW-1.3.0.zip** from the release page and extract it.
-   The ZIP contains the kext and `BOOT-ARGS.txt`; guides are available online.
+2. Download **AirPortRTW-1.3.1.zip** from the release page and extract it.
+   The ZIP contains the kext and `BOOT-ARGS.txt`. Guides are available online.
    The “Source code” downloads do not contain a ready-to-use driver.
 3. Follow the [installation guide](docs/INSTALLATION.md) for your macOS version.
    Ventura uses the system Wi-Fi components. Sonoma, Sequoia and Tahoe need
@@ -60,7 +60,33 @@ To check which build is loaded, run this in Terminal:
 ioreg -r -c AirPortRTW -l | grep DriverBuild
 ```
 
-For this release, the result should show `1.3.0`.
+For this release, the result should show `1.3.1`.
+
+## Bluetooth on macOS Tahoe 26.7.5
+
+If Bluetooth switches itself off after an update, see
+[Emilelu’s BlueToolFixup-Fix26 2.7.3 release](https://github.com/Emilelu/BlueToolFixup-Fix26/releases/tag/v2.7.3-fix26)
+and the [setup instructions](https://github.com/Emilelu/BlueToolFixup-Fix26#install).
+This optional Bluetooth kext is separate from AirPortRTW. If Bluetooth already
+works, keep your current setup.
+
+On one RTL8821CE system (Bluetooth USB ID `0bda:b00a`, macOS build `25G450`),
+Bluetooth worked again after `bluetoothExternalDongleFailed` changed from
+`01` to `00` with BlueToolFixup-Fix26 loaded. The effect of the kext
+change alone is unknown.
+
+Before changing anything, back up your EFI and check your current NVRAM values
+with these read-only commands.
+
+```sh
+nvram bluetoothExternalDongleFailed
+nvram bluetoothInternalControllerInfo
+```
+
+The [fork’s NVRAM guide](https://github.com/Emilelu/BlueToolFixup-Fix26#required-nvram-not-boot-arguments)
+specifies one zero byte for the first value and 14 zero bytes for the second.
+If you try the fork, extract `BlueToolFixup-kext.zip`, replace your existing
+`BlueToolFixup.kext` and keep a single entry after Lilu in OpenCore.
 
 ## Turn off automatic roaming
 
@@ -78,8 +104,10 @@ All four supported driver arguments are listed in [BOOT-ARGS.txt](docs/BOOT-ARGS
 - Some WPA3 attempts may receive an SAE rejection before a later attempt
   succeeds. A WPA3 guest network also failed to obtain an IP address in one
   setup. These separate issues remain open.
-- **Heavy downloads or speed tests can cause packet drops.** Not all traffic
-  losses have been resolved.
+- **Heavy uploads and downloads at the same time** can still cause packet
+  drops and high latency. Background Wi-Fi scans can briefly reduce throughput.
+- Some 5 GHz networks have shown connection stalls despite a Wi-Fi connection.
+  A fix for these reports has yet to be confirmed.
 - Reconnecting after sleep can be slow. Deep sleep and hibernation are not
   fully reliable on all systems.
 - WPA2-Enterprise is experimental and has not been verified on hardware.

@@ -103,12 +103,14 @@ static dma_addr_t compat_dma_map(struct device *, void *ptr, size_t size, int di
     if (!g_pci_dev_instance || !ptr) return 0;
 
     IOPhysicalAddress phys = 0;
-    void *bounce = g_pci_dev_instance->allocCoherent(size, &phys);
+    void *bounce = g_pci_dev_instance->allocBounce(size, &phys, ptr);
     if (!bounce) return 0;
 
-    g_pci_dev_instance->setBounceOrigVA(phys, ptr);
-    if (dir == 1 || dir == 2)
+    // A reused mapping must never expose bytes from the previous packet.
+    if (dir == DMA_TO_DEVICE || dir == DMA_BIDIRECTIONAL)
         memcpy(bounce, ptr, size);
+    else
+        memset(bounce, 0, size);
     return (dma_addr_t)phys;
 }
 
@@ -121,11 +123,17 @@ static void compat_dma_unmap(struct device *, dma_addr_t addr, size_t, int)
 static void compat_dma_sync_cpu(struct device *, dma_addr_t addr,
                                 size_t size, int dir)
 {
-    if (dir == 0 && g_pci_dev_instance)
+    if (dir == DMA_FROM_DEVICE && g_pci_dev_instance)
         g_pci_dev_instance->syncBounceForCpu((IOPhysicalAddress)addr, size);
 }
 
 static void compat_dma_sync_dev(struct device *, dma_addr_t, size_t, int) {}
+
+static size_t compat_dma_sync_rx_cpu(dma_addr_t addr, size_t capacity, size_t desc)
+{
+    return g_pci_dev_instance ?
+        g_pci_dev_instance->syncRxBounceForCpu((IOPhysicalAddress)addr, capacity, desc) : 0;
+}
 
 struct rtw88_dma_alloc_ops _dma_ops = {
     .alloc_coherent = compat_dma_alloc,
@@ -134,4 +142,5 @@ struct rtw88_dma_alloc_ops _dma_ops = {
     .unmap_single = compat_dma_unmap,
     .sync_single_for_cpu = compat_dma_sync_cpu,
     .sync_single_for_device = compat_dma_sync_dev,
+    .sync_rx_for_cpu = compat_dma_sync_rx_cpu,
 };

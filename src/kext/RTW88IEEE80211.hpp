@@ -20,6 +20,7 @@
 #include <kern/thread_call.h>
 #include "RTW88Roaming.hpp"
 #include "RTW88WPA3.hpp"
+#include "RTW88Enterprise.hpp"
 #include "RTW88RRM.hpp"
 #include "RTW88Lifecycle.hpp"
 #include "RTW88RoamSwitch.hpp"
@@ -70,6 +71,10 @@ struct RTW88DMAEntry {
     size_t   size;
     void    *orig_va;
     RTW88DMAEntry *next;
+    /* Added with RTW88DMAIndex.hpp; IOMallocZero leaves them zeroed. */
+    RTW88DMAEntry *prev;    /* doubly linked list of live entries */
+    RTW88DMAEntry *hnext;   /* hash chain keyed by phys */
+    unsigned cls;           /* bounce pool size class; 0 = not poolable */
 };
 
 class RTW88HwOps;
@@ -94,6 +99,20 @@ public:
     virtual void   freeCoherentByPhys(IOPhysicalAddress phys) = 0;
     virtual void   setBounceOrigVA(IOPhysicalAddress phys, void *orig_va) = 0;
     virtual void   syncBounceForCpu(IOPhysicalAddress dma, size_t size) = 0;
+    virtual size_t syncRxBounceForCpu(IOPhysicalAddress dma, size_t capacity, size_t) {
+        syncBounceForCpu(dma, capacity);
+        return capacity;
+    }
+    /* Per-packet bounce buffer for dma_map_single(). The default keeps the old
+     * behaviour (fresh coherent allocation); AirPortRTW overrides it with a
+     * pooled, O(1) implementation. */
+    virtual void  *allocBounce(size_t size, IOPhysicalAddress *phys, void *orig_va) {
+        IOPhysicalAddress address = 0;
+        void *v = allocCoherent(size, &address);
+        if (v) setBounceOrigVA(address, orig_va);
+        if (phys) *phys = address;
+        return v;
+    }
     virtual void   resumeTxIfStalled() = 0;
     virtual ~RTW88HwOps() {}
 };
@@ -205,6 +224,9 @@ public:
         _scanReturnState==RTW88_STATE_CONNECTED && _manualScanChannelCount && !_manualScanOnHomeChannel; }
     void beginWakeTrace();
     void wakeTrace(const char*);
+    uint32_t txEventCount(RTW88Lifecycle::TxEvent event) const {
+        return __atomic_load_n(&_queueTrace.events[event], __ATOMIC_RELAXED);
+    }
     void recordTxEvent(unsigned slot) { if(slot<RTW88Lifecycle::TxEvents)__atomic_add_fetch(&_queueTrace.events[slot],1U,__ATOMIC_RELAXED); }
     void sampleQueueTrace(uint64_t now,uint64_t drops,uint64_t stalls,unsigned depth) { _queueTrace.sample(now,drops,stalls,depth,unsigned(_state)); }
     void restoreSTAChannelAfterAWDL();
@@ -291,6 +313,16 @@ public:
     uint8_t   txNSS() const;
     uint8_t channelWidthMHz() const { return _connChanWidth; }
     bool txAggregationActive() const { return _txBaActive; }
+    enum ReorderStat : unsigned {
+        ReorderBuffered, ReorderLate, ReorderDuplicate, ReorderTimeouts,
+        ReorderSkipped, ReorderMaxWaitMs, ReorderStats
+    };
+    uint64_t reorderStat(ReorderStat stat) const {
+        return __atomic_load_n(&_reorderStats[stat], __ATOMIC_RELAXED);
+    }
+    uint64_t rxQoSHtControlFrames() const {
+        return __atomic_load_n(&_rxQoSHtControlFrames, __ATOMIC_RELAXED);
+    }
     uint32_t receivedFrameCount() const { return _rxFrameCount; }
     const char *scanEngine() const { return _scanEngine; }
     uint32_t scanChannelCount() const { return _lastScanChannelCount; }
@@ -403,7 +435,7 @@ private:
     void      handleEAPOL(const uint8_t *data, uint32_t len);
     bool      deriveKeys(const uint8_t *anonce, const uint8_t *snonce);
     bool      sendEAPOLKey(int step, const uint8_t *replay_counter,
-                            bool install, bool ack, bool mic);
+                            bool install, bool ack, bool mic, uint64_t m4Ticket = 0);
 
     /* A-MPDU BlockAck (aggregation) negotiation */
     bool      htAllowed() const;   /* HT/VHT/A-MPDU usable on this link? */
@@ -424,7 +456,7 @@ private:
     void      rxBaTeardown(uint8_t tid);
     void      rxBaTeardownAll();
     void      rxReorderInput(uint8_t tid, struct sk_buff *skb, uint16_t sn);
-    void      rxReorderArmTimer();
+    void      rxReorderArmTimer(uint64_t deadlineNs);
     void      rxReorderFlushStale();
     static void reorderTimerFired(OSObject *owner, IOTimerEventSource *t);
 
@@ -432,7 +464,8 @@ private:
     bool      txMgmtFrame(const uint8_t *frame, uint32_t len);
     bool      txNullFunc(bool powerSave);
     bool      txProbeRequest();
-    bool      txDataFrame(mbuf_t m);
+    int       submitDataFrame(mbuf_t m, uint64_t m4Ticket = 0);
+    bool      txDataFrame(mbuf_t m, uint64_t m4Ticket = 0);
     bool      tryDeliverAWDLDataFrame(struct sk_buff *skb);
     void      deliverAWDLEthernet(const uint8_t *da, const uint8_t *sa,
                                   uint16_t ethertype,
@@ -492,6 +525,10 @@ private:
     uint32_t            _txBatchPending = 0;
     uint32_t            _txBatchFrames = 0;
     uint32_t            _txBatchFlushes = 0;
+    RTW88Enterprise::M4Delivery _enterpriseM4;
+    IOTimerEventSource *_enterpriseM4Timer = nullptr;
+    bool initEnterpriseM4Timer(IOWorkLoop *rxwl);
+    void finishEnterpriseM4();
     bool                _enterpriseAuthorized = false;
     bool                _internalEapolTx = false;
     bool                _externalPTKInstalled = false;
@@ -593,8 +630,8 @@ private:
     uint16_t _baBufSize  = 64;     /* advertised BlockAck buffer/window size   */
 
     /* RX A-MPDU reorder buffer — one per TID with an active downlink BA.
-     * Touched from the RX workloop (frame input) and the IEEE80211 workloop
-     * (flush timer, disconnect teardown), so guarded by _rxBaLock.  Frames are
+     * Frame input and the timer share the RX workloop. BA setup and teardown
+     * can run concurrently, so guard the entire lookup with _rxBaLock. Frames are
      * always delivered with the lock dropped to avoid holding it across the
      * network-stack input path. */
     static const uint16_t kRxBaMaxBuf   = 64;
@@ -605,8 +642,12 @@ private:
         uint16_t  headSn;          /* next expected SN (12-bit, mod 4096) */
         uint16_t  bufSize;         /* reorder window size */
         uint32_t  stored;          /* frames currently buffered */
-        struct sk_buff *buf[kRxBaMaxBuf];   /* indexed by SN % bufSize */
+        struct sk_buff *buf[kRxBaMaxBuf];   /* indexed by SN % kRxBaMaxBuf */
+        uint64_t arrivalNs[kRxBaMaxBuf];   /* valid only for occupied slots */
     };
+    void rxReorderAdvance(RxReorder *r, uint16_t count, uint64_t nowNs,
+                          struct sk_buff **out, uint32_t &nout);
+    uint64_t _reorderStats[ReorderStats] = {};
     RxReorder *_rxBa[kRxBaNumTid] = {};
     IOLock    *_rxBaLock      = nullptr;
     IOTimerEventSource *_reorderTimer = nullptr;
@@ -666,5 +707,6 @@ private:
     uint64_t _rxNoiseSample = 0;
 
     /* Diagnostics: periodic logging of RX activity during scan */
+    uint64_t _rxQoSHtControlFrames = 0;
     uint32_t _rxFrameCount = 0;
 };

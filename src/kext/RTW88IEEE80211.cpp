@@ -595,7 +595,7 @@ bool RTW88IEEE80211::init(RTW88RxDelegate *delegate, struct pci_dev *pci)
     _rxBaLock = IOLockAlloc();
     if (!_rxBaLock) return false;
     IOWorkLoop *rxwl = _parent ? _parent->getRxWorkLoop() : nullptr;
-    if (!rxwl) return false;
+    if (!rxwl || !initEnterpriseM4Timer(rxwl)) return false;
     _reorderTimer = IOTimerEventSource::timerEventSource(this,
         &RTW88IEEE80211::reorderTimerFired);
     if (!_reorderTimer) return false;
@@ -648,7 +648,7 @@ bool RTW88IEEE80211::init(RTW88PCIDevice *dev, struct pci_dev *pci)
     _rxBaLock = IOLockAlloc();
     if (!_rxBaLock) return false;
     IOWorkLoop *rxwl = _parent ? _parent->getRxWorkLoop() : nullptr;
-    if (!rxwl) return false;
+    if (!rxwl || !initEnterpriseM4Timer(rxwl)) return false;
     _reorderTimer = IOTimerEventSource::timerEventSource(this,
         &RTW88IEEE80211::reorderTimerFired);
     if (!_reorderTimer) return false;
@@ -656,6 +656,15 @@ bool RTW88IEEE80211::init(RTW88PCIDevice *dev, struct pci_dev *pci)
 
     IOLog("rtw88: RTW88IEEE80211 initialized\n");
     return true;
+}
+
+bool RTW88IEEE80211::initEnterpriseM4Timer(IOWorkLoop *rxwl)
+{
+    _enterpriseM4Timer = IOTimerEventSource::timerEventSource(this,
+        [](OSObject *owner, IOTimerEventSource *) {
+            static_cast<RTW88IEEE80211 *>(owner)->finishEnterpriseM4();
+        });
+    return _enterpriseM4Timer && rxwl->addEventSource(_enterpriseM4Timer) == kIOReturnSuccess;
 }
 
 void RTW88IEEE80211::free()
@@ -667,6 +676,13 @@ void RTW88IEEE80211::free()
     /* The compat layer keeps a raw callback context.  Clear it before this
      * object can disappear so a late RX/TX completion cannot call freed memory. */
     rtw88_set_hw_callbacks(nullptr, nullptr);
+    if (_enterpriseM4Timer) {
+        _enterpriseM4Timer->cancelTimeout();
+        if (IOWorkLoop *wl = _enterpriseM4Timer->getWorkLoop())
+            wl->removeEventSource(_enterpriseM4Timer);
+        _enterpriseM4Timer->release();
+        _enterpriseM4Timer = nullptr;
+    }
     _roamSwitch.clear();
     clearKeys();
     releaseSta();
@@ -699,6 +715,7 @@ void RTW88IEEE80211::free()
 
 void RTW88IEEE80211::clearKeys()
 {
+    _enterpriseM4.reset();
     clearWPA3();
     resetRoamingState();
     if (_powered && _hw && _hw->ops && _hw->ops->set_key) {
@@ -1141,7 +1158,7 @@ IOReturn RTW88IEEE80211::setAWDLChannel(uint16_t channel)
         return kIOReturnBusy;
     if (!_powered || !_hw || !_hw->wiphy || channel == 0)
         return kIOReturnNotReady;
-    // Diagnostic boot policy: no AWDL retune, including idle discovery.
+    // The hop policy also applies during idle discovery.
     // Same-channel operation still goes through normal regulatory/state checks.
     if(_awdlHopsDisabled && (!_hw->conf.chandef.chan ||
        _hw->conf.chandef.chan->hw_value!=channel)) {
@@ -1363,10 +1380,23 @@ UInt32 RTW88IEEE80211::outputPacket(mbuf_t m)
         }
     }
 
-    /* txDataFrame() encapsulates the Ethernet frame as an 802.11 data frame
-     * and consumes (frees) the mbuf in all paths. */
-    if (txDataFrame(m)) {recordTxEvent(RTW88Lifecycle::Submitted);return kIOReturnOutputSuccess;}
-    recordTxEvent(RTW88Lifecycle::DropEncap);
+    const int result = submitDataFrame(m);
+    if (result == -ENOSPC) {
+        // The PCI write rejected the skb. Keep the original Ethernet mbuf for retry.
+        recordTxEvent(RTW88Lifecycle::RingFull);
+        return kIOReturnOutputStall;
+    }
+    if (m) mbuf_freem(m);
+    if (result == 0) {
+        recordTxEvent(RTW88Lifecycle::Submitted);
+        return kIOReturnOutputSuccess;
+    }
+    if (result == -EBUSY)
+        recordTxEvent(RTW88Lifecycle::DropDmaMap);
+    else if (result == -EINVAL || result == -ENOMEM)
+        recordTxEvent(RTW88Lifecycle::DropEncap);
+    else
+        recordTxEvent(RTW88Lifecycle::DropHci);
     return kIOReturnOutputDropped;
 }
 
@@ -1978,6 +2008,13 @@ void RTW88IEEE80211::processRxData(struct sk_buff *skb)
         return;
     }
 
+    if (skb->len < ieee80211_get_hdrlen_from_skb(skb)) {
+        kfree_skb(skb);
+        return;
+    }
+    if (rtw88_has_ht_control(infraFc))
+        __atomic_add_fetch(&_rxQoSHtControlFrames, 1, __ATOMIC_RELAXED);
+
     /* If this TID has an active downlink BlockAck agreement, run the frame
      * through the per-TID reorder buffer so A-MPDU subframes (and frames
      * retransmitted in a later A-MPDU) reach the stack in order.  Delivering
@@ -1990,11 +2027,10 @@ void RTW88IEEE80211::processRxData(struct sk_buff *skb)
      * unicast reorder window or be dropped as "stale" by it. */
     if (ieee80211_is_data_qos(hdr->frame_control) &&
         !is_multicast_ether_addr(hdr->addr1)) {
-        uint16_t hdrlen = ieee80211_get_hdrlen_from_skb(skb);
-        if (skb->len >= hdrlen &&
-            (skb->data[hdrlen - 2] & 0x60) != 0x20) {   /* ack policy != NoAck */
-            uint8_t tid = (uint8_t)(skb->data[hdrlen - 2] & 0x0f);
-            if (tid < kRxBaNumTid && _rxBa[tid] && _rxBa[tid]->active) {
+        uint8_t qosControl = skb->data[rtw88_qos_offset(infraFc)];
+        if ((qosControl & 0x60) != 0x20) {   /* ack policy != NoAck */
+            uint8_t tid = (uint8_t)(qosControl & 0x0f);
+            if (tid < kRxBaNumTid) {
                 uint16_t sn = (uint16_t)
                     ((le16_to_cpu(hdr->seq_ctrl) & 0xFFF0) >> 4);
                 rxReorderInput(tid, skb, sn);   /* takes ownership of skb */
@@ -2049,7 +2085,7 @@ void RTW88IEEE80211::deliverDataFrame(struct sk_buff *skb)
 
     bool amsdu = false;
     if (ieee80211_is_data_qos(hdr->frame_control))
-        amsdu = (skb->data[hdrlen - 2] & 0x80) != 0;  /* QoS-ctl A-MSDU bit */
+        amsdu = (skb->data[rtw88_qos_offset(le16_to_cpu(hdr->frame_control))] & 0x80) != 0;  /* QoS-ctl A-MSDU bit */
 
     if (amsdu && !prot && keyed) {
         uint32_t n = ++_rxUnprotectedDropped;
@@ -2283,119 +2319,138 @@ void RTW88IEEE80211::rxBaTeardownAll()
      * every TID inactive/empty and does nothing). */
 }
 
+static uint64_t reorderNowNs()
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+/* Under _rxBaLock, advance through count positions (including holes), then
+ * release any contiguous run. At entry the window contains at most 63 frames
+ * because its head is missing. Even with the incoming frame, out[64] fits. */
+void RTW88IEEE80211::rxReorderAdvance(RxReorder *r, uint16_t count, uint64_t nowNs,
+                                     struct sk_buff **out, uint32_t &nout)
+{
+    uint32_t skipped = 0;
+    uint64_t maxWaitMs = 0;
+    while (r->stored) {
+        const uint16_t idx = r->headSn % kRxBaMaxBuf;
+        if (r->buf[idx]) {
+            out[nout++] = r->buf[idx];
+            r->buf[idx] = nullptr;
+            --r->stored;
+            const uint64_t waitMs = (nowNs - r->arrivalNs[idx]) / 1000000ULL;
+            if (waitMs > maxWaitMs) maxWaitMs = waitMs;
+        } else if (count) {
+            ++skipped;
+        } else {
+            break;
+        }
+        r->headSn = (r->headSn + 1) & 0xfff;
+        if (count) --count;
+    }
+    // A large forward jump need not iterate over the empty tail.
+    r->headSn = (r->headSn + count) & 0xfff;
+    if (skipped || count)
+        __atomic_add_fetch(&_reorderStats[ReorderSkipped], skipped + count, __ATOMIC_RELAXED);
+    if (maxWaitMs > reorderStat(ReorderMaxWaitMs))
+        __atomic_store_n(&_reorderStats[ReorderMaxWaitMs], maxWaitMs, __ATOMIC_RELAXED);
+}
+
 void RTW88IEEE80211::rxReorderInput(uint8_t tid, struct sk_buff *skb, uint16_t sn)
 {
     struct sk_buff *out[kRxBaMaxBuf];
     uint32_t nout = 0;
-    bool needTimer = false;
-
     IOLockLock(_rxBaLock);
     RxReorder *r = _rxBa[tid];
-    if (!r || !r->active) {            /* torn down between dispatch and here */
+    if (!r || !r->active) {
         IOLockUnlock(_rxBaLock);
         deliverDataFrame(skb);
         return;
     }
-
-    uint16_t rel = (uint16_t)((sn - r->headSn) & 0xFFF);
-    if (rel >= 2048) {                 /* before the window: stale / duplicate */
+    const uint16_t rel = (sn - r->headSn) & 0xfff;
+    if (!rel && !r->stored) {
+        // The common in-order case needs neither a clock read nor a timer.
+        r->headSn = (sn + 1) & 0xfff;
         IOLockUnlock(_rxBaLock);
+        deliverDataFrame(skb);
+        return;
+    }
+    const uint16_t idx = sn % kRxBaMaxBuf;
+    if (rel >= 2048 || (rel < r->bufSize && r->buf[idx])) {
+        IOLockUnlock(_rxBaLock);
+        const ReorderStat stat = rel >= 2048 ? ReorderLate : ReorderDuplicate;
+        __atomic_add_fetch(&_reorderStats[stat], 1, __ATOMIC_RELAXED);
         kfree_skb(skb);
         return;
     }
 
-    if (rel >= r->bufSize) {
-        /* sn is ahead of the window — slide the window up, releasing buffered
-         * frames that fall out the bottom (in order; missing ones are lost). */
-        uint16_t newHead = (uint16_t)((sn + 1 - r->bufSize) & 0xFFF);
-        while (((newHead - r->headSn) & 0xFFF) != 0 &&
-               ((newHead - r->headSn) & 0xFFF) < 2048 && nout < kRxBaMaxBuf) {
-            uint16_t hidx = r->headSn % kRxBaMaxBuf;
-            if (r->buf[hidx]) {
-                out[nout++] = r->buf[hidx];
-                r->buf[hidx] = nullptr;
-                r->stored--;
-            }
-            r->headSn = (uint16_t)((r->headSn + 1) & 0xFFF);
-        }
-    }
-
-    uint16_t idx = sn % kRxBaMaxBuf;
-    if (r->buf[idx]) {                 /* duplicate within the window */
-        kfree_skb(skb);
-    } else {
-        r->buf[idx] = skb;
-        r->stored++;
-    }
-
-    /* Release the in-order run starting at head. */
-    while (r->stored > 0 && nout < kRxBaMaxBuf) {
-        uint16_t hidx = r->headSn % kRxBaMaxBuf;
-        if (!r->buf[hidx]) break;
-        out[nout++] = r->buf[hidx];
-        r->buf[hidx] = nullptr;
-        r->stored--;
-        r->headSn = (uint16_t)((r->headSn + 1) & 0xFFF);
-    }
-    needTimer = (r->stored > 0);
+    const uint64_t nowNs = reorderNowNs();
+    if (rel >= r->bufSize)
+        rxReorderAdvance(r, rel + 1 - r->bufSize, nowNs, out, nout);
+    r->buf[idx] = skb;
+    r->arrivalNs[idx] = nowNs;
+    ++r->stored;
+    if (r->headSn == sn)
+        rxReorderAdvance(r, 0, nowNs, out, nout);
+    else
+        __atomic_add_fetch(&_reorderStats[ReorderBuffered], 1, __ATOMIC_RELAXED);
+    const bool waiting = r->stored != 0;
     IOLockUnlock(_rxBaLock);
 
-    for (uint32_t i = 0; i < nout; i++)
+    if (waiting && !_reorderTimerArmed)
+        rxReorderArmTimer(nowNs + kReorderTimeoutMs * 1000000ULL);
+    for (uint32_t i = 0; i < nout; ++i)
         deliverDataFrame(out[i]);
-
-    if (needTimer)
-        rxReorderArmTimer();
 }
 
-void RTW88IEEE80211::rxReorderArmTimer()
+void RTW88IEEE80211::rxReorderArmTimer(uint64_t deadlineNs)
 {
-    /* Preserve the outstanding deadline. Re-arming on every incoming frame
-     * can starve delivery indefinitely while a sequence-number hole exists.
-     * Both callers and the callback execute on the RX workloop. */
-    if (_reorderTimer && !_reorderTimerArmed) {
-        _reorderTimerArmed = true;
-        _reorderTimer->setTimeoutMS(kReorderTimeoutMs);
-    }
+    if (!_reorderTimer || _reorderTimerArmed) return;
+    const uint64_t nowNs = reorderNowNs();
+    const uint64_t remaining = deadlineNs > nowNs ? deadlineNs - nowNs : 1;
+    _reorderTimerArmed = true;
+    _reorderTimer->setTimeoutMS((uint32_t)((remaining + 999999ULL) / 1000000ULL));
 }
 
-/* Timer: a hole has persisted past the reorder timeout (the missing frame is
- * not coming).  Force progress by releasing past the first hole on each TID. */
+/* The shared timer may belong to a gap that has already closed. Only cross
+ * holes up to the furthest expired slot in sequence order. A younger frame
+ * before that slot must also be delivered, while later gaps keep their age. */
 void RTW88IEEE80211::rxReorderFlushStale()
 {
     struct sk_buff *out[kRxBaMaxBuf];
-    uint32_t nout = 0;
-    bool again = false;
-
-    IOLockLock(_rxBaLock);
-    for (uint8_t tid = 0; tid < kRxBaNumTid; tid++) {
+    uint64_t nextNs = 0;
+    for (uint8_t tid = 0; tid < kRxBaNumTid; ++tid) {
+        uint32_t nout = 0;
+        IOLockLock(_rxBaLock);
         RxReorder *r = _rxBa[tid];
-        if (!r || !r->active || r->stored == 0) continue;
-
-        /* Skip leading holes (lost frames), then release the next run. */
-        uint32_t guard = 0;
-        while (r->stored > 0 && guard < 4096) {
-            uint16_t hidx = r->headSn % kRxBaMaxBuf;
-            if (r->buf[hidx]) break;
-            r->headSn = (uint16_t)((r->headSn + 1) & 0xFFF);
-            guard++;
+        if (r && r->active && r->stored) {
+            const uint64_t nowNs = reorderNowNs();
+            const uint64_t timeoutNs = kReorderTimeoutMs * 1000000ULL;
+            uint16_t through = 0;
+            for (uint16_t pos = 0; pos < r->bufSize; ++pos) {
+                const uint16_t idx = (r->headSn + pos) % kRxBaMaxBuf;
+                if (r->buf[idx] && nowNs - r->arrivalNs[idx] >= timeoutNs)
+                    through = pos + 1;
+            }
+            if (through) {
+                __atomic_add_fetch(&_reorderStats[ReorderTimeouts], 1, __ATOMIC_RELAXED);
+                rxReorderAdvance(r, through, nowNs, out, nout);
+            }
+            if (r->stored) {
+                for (uint16_t idx = 0; idx < kRxBaMaxBuf; ++idx) {
+                    if (!r->buf[idx]) continue;
+                    const uint64_t deadline = r->arrivalNs[idx] + timeoutNs;
+                    if (!nextNs || deadline < nextNs) nextNs = deadline;
+                }
+            }
         }
-        while (r->stored > 0 && nout < kRxBaMaxBuf) {
-            uint16_t hidx = r->headSn % kRxBaMaxBuf;
-            if (!r->buf[hidx]) break;
-            out[nout++] = r->buf[hidx];
-            r->buf[hidx] = nullptr;
-            r->stored--;
-            r->headSn = (uint16_t)((r->headSn + 1) & 0xFFF);
-        }
-        if (r->stored > 0) again = true;
+        IOLockUnlock(_rxBaLock);
+        for (uint32_t i = 0; i < nout; ++i)
+            deliverDataFrame(out[i]);
     }
-    IOLockUnlock(_rxBaLock);
-
-    for (uint32_t i = 0; i < nout; i++)
-        deliverDataFrame(out[i]);
-
-    if (again)
-        rxReorderArmTimer();
+    if (nextNs) rxReorderArmTimer(nextNs);
 }
 
 void RTW88IEEE80211::reorderTimerFired(OSObject *owner, IOTimerEventSource *)
@@ -2416,6 +2471,10 @@ void RTW88IEEE80211::txStatus(struct sk_buff *skb)
     struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
     if (!(info->flags & IEEE80211_TX_CTL_REQ_TX_STATUS))
         return;
+    // The firmware report callback holds the report queue lock. Publish the
+    // receipt here and finish the handshake on the RX workloop after unlock.
+    if (_enterpriseM4.acknowledge(skb->enterprise_m4_ticket, info->flags & IEEE80211_TX_STAT_ACK))
+        _enterpriseM4Timer->setTimeoutMS(0);
     observeBtmTx(skb->data,skb->len,(info->flags&IEEE80211_TX_STAT_ACK)!=0);
     if(skb->len>=32 && skb->data[0]==0xd0 && skb->data[24]==5 && skb->data[25]==1 &&
        !memcmp(skb->data+4,_targetBSS.bssid,6)) {
@@ -4289,6 +4348,7 @@ void RTW88IEEE80211::handleEAPOL(const uint8_t *data, uint32_t len)
             IOLog("rtw88: stale M1 dropped\n");
             return;
         }
+        if (_enterprise) _enterpriseM4.reset();
         bool fresh = !_snonceValid || memcmp(_anonce, data + 17, 32) != 0;
         if (fresh) read_random(_snonce, 32);
         memcpy(_anonce, data + 17, 32);
@@ -4363,6 +4423,7 @@ void RTW88IEEE80211::handleEAPOL(const uint8_t *data, uint32_t len)
         }
         memcpy(_replayCtr, data + 9, 8);
 
+        if (_enterprise && !duplicate) _enterpriseAuthorized = false;
         if (!installKey(&_ptkConf, true, 0, WLAN_CIPHER_SUITE_CCMP,
                         _ptk + 32, 16)) {
             roamTrace("ptk-install-failed");
@@ -4378,30 +4439,53 @@ void RTW88IEEE80211::handleEAPOL(const uint8_t *data, uint32_t len)
         roamTrace("data-keys-installed");
 
         if (_enterprise && !_gtkConf) return;
+        uint64_t m4Ticket = 0;
+        if (_enterprise && (!duplicate || !_enterpriseAuthorized)) {
+            if (memcmp(_installedM3ReplayCtr, _replayCtr, 8)) _enterpriseM4.reset();
+            m4Ticket = _enterpriseM4.ticket();
+        }
         memcpy(_installedM3ReplayCtr, _replayCtr, 8);
         _m3KeysInstalled = true;
         _handshakePending = false;
-        if (!sendEAPOLKey(4, _replayCtr, false, false, true)) {
+        if (!sendEAPOLKey(4, _replayCtr, false, false, true, m4Ticket)) {
             roamTrace("eapol-m4-tx-failed");
             IOLog("rtw88: M4 submission failed; awaiting M3 retry\n");
             return;
         }
         IOLog("rtw88: M4 submitted duplicate=%d; AP acceptance unverified\n", duplicate);
         roamTrace("eapol-m4-submitted-ap-unverified",unsigned(duplicate));
-        _enterpriseAuthorized = _enterprise;
+        // The M1 deadline bounds retries, failed submissions and lost reports.
+        // A duplicate on an already-open port only needs another M4.
+        if (_enterprise) return;
         _associatedVisible = true;
         _state = RTW88_STATE_CONNECTED;
         _timer->cancelTimeout();
         if (_parent)
             _parent->setLinkStatus(kIONetworkLinkActive | kIONetworkLinkValid);
-        if (_enterprise && _delegate) _delegate->rtw88Event(kRTW88EventHandshakeDone, nullptr);
         if (!duplicate) startTxAggregation();   /* keys are installed — negotiate uplink A-MPDU */
         IOLog("rtw88: WPA2 connected! gtk_len=%u gtk_idx=%u\n", gtk_len, gtk_idx);
     }
 }
 
+void RTW88IEEE80211::finishEnterpriseM4()
+{
+    if (!_enterpriseM4.consume() || !_enterprise || !_powered || !_sta ||
+        authenticationCancelled() || _state != RTW88_STATE_HANDSHAKING ||
+        _handshakePending || !_m3KeysInstalled || !_ptkConf || !_gtkConf)
+        return;
+
+    // A MAC ACK confirms delivery of M4. The AP sends no fifth EAPOL message.
+    _enterpriseAuthorized = true;
+    _state = RTW88_STATE_CONNECTED;
+    _timer->cancelTimeout();
+    roamTrace("enterprise-m4-acked");
+    if (_parent) _parent->setLinkStatus(kIONetworkLinkActive | kIONetworkLinkValid);
+    if (_delegate) _delegate->rtw88Event(kRTW88EventHandshakeDone, nullptr);
+    startTxAggregation();
+}
+
 bool RTW88IEEE80211::sendEAPOLKey(int step, const uint8_t *replay_counter,
-                                    bool install, bool ack, bool mic)
+                                    bool install, bool ack, bool mic, uint64_t m4Ticket)
 {
     uint8_t frame[512] = {};
     uint8_t *eth = frame;
@@ -4466,7 +4550,7 @@ bool RTW88IEEE80211::sendEAPOLKey(int step, const uint8_t *replay_counter,
      * TK as ordinary supplicants do. Pairwise M2/M4 keep the proven path. */
     _eapolTxProtect = (step == 5);
     _internalEapolTx = true;
-    bool submitted = txDataFrame(m);
+    bool submitted = txDataFrame(m, m4Ticket);
     _internalEapolTx = false;
     _eapolTxProtect = false;
     IOLog("rtw88: EAPOL %s%d submission=%d len=%u\n", step == 5 ? "G" : "M",
@@ -5527,7 +5611,8 @@ void RTW88IEEE80211::copyRoamDiagnostics(char *out,uint32_t capacity,uint64_t no
         (unsigned long long)_queueTrace.stallTotal,(unsigned long long)_queueTrace.dropDelta,
         (unsigned long long)_queueTrace.stallDelta,_queueTrace.queued,_queueTrace.state);
     static const char *const txNames[]={"stall_power","stall_scan","stall_awdl","stall_ring","drop_offline","drop_keys","drop_encap",
-        "submitted","start_calls","gate_awdl_checks","gate_scan_checks","gate_ring_checks","gate_depth_checks","queue_resumes"};
+        "submitted","start_calls","gate_awdl_checks","gate_scan_checks","gate_ring_checks","gate_depth_checks","queue_resumes",
+        "ring_full","drop_dma_map","drop_hci","stall_recovered"};
     static_assert(sizeof(txNames)/sizeof(txNames[0])==RTW88Lifecycle::TxEvents,"TX counter names");
     for(unsigned i=0;i<RTW88Lifecycle::TxEvents;++i)
         ROAM_APPEND("tx_%s=%u\n",txNames[i],__atomic_load_n(&_queueTrace.events[i],__ATOMIC_RELAXED));
@@ -6080,11 +6165,18 @@ void RTW88IEEE80211::deliverAWDLEthernet(const uint8_t *da, const uint8_t *sa,
     _parent->injectRxAWDLFrame(m);
 }
 
-bool RTW88IEEE80211::txDataFrame(mbuf_t m)
+bool RTW88IEEE80211::txDataFrame(mbuf_t m, uint64_t m4Ticket)
+{
+    const int result = submitDataFrame(m, m4Ticket);
+    if (m) mbuf_freem(m);
+    return result == 0;
+}
+
+// Borrows the Ethernet mbuf. The HCI bridge consumes the newly built skb on every path.
+int RTW88IEEE80211::submitDataFrame(mbuf_t m, uint64_t m4Ticket)
 {
     if (!m || !_powered || !_hw || !_hw->ops || !_hw->ops->tx || !_vif || !_sta) {
-        if (m) mbuf_freem(m);
-        return false;
+        return -EINVAL;
     }
 
     /* The mbuf is an Ethernet frame: [DA(6)][SA(6)][ethertype(2)][payload].
@@ -6092,18 +6184,18 @@ bool RTW88IEEE80211::txDataFrame(mbuf_t m)
      * encapsulate: 802.11 data header (24) + LLC/SNAP (8) + IP payload.
      * mac80211 normally does this; we are bypassing mac80211's tx path. */
     size_t total = mbuf_pkthdr_len(m);
-    if (total < 14 || total > 2048) { mbuf_freem(m); return false; }
+    if (total < 14 || total > 2048) return -EINVAL;
     uint32_t paylen = (uint32_t)total - 14;
 
     uint8_t eh[14];
-    if (mbuf_copydata(m, 0, 14, eh) != 0) { mbuf_freem(m); return false; }
+    if (mbuf_copydata(m, 0, 14, eh) != 0) return -EINVAL;
     uint16_t ethertype = (uint16_t)((eh[12] << 8) | eh[13]);
 
     if (_enterprise && ethertype == ETH_P_PAE) {
         uint8_t ehdr[4] = {}, type = 0;
         if (paylen < sizeof(ehdr) || mbuf_copydata(m, 14, sizeof(ehdr), ehdr) != 0 ||
             !RTW88Enterprise::eapol(ehdr, paylen, type) || (type == 3 && !_internalEapolTx)) {
-            mbuf_freem(m); return false;
+            return -EINVAL;
         }
     }
 
@@ -6124,7 +6216,7 @@ bool RTW88IEEE80211::txDataFrame(mbuf_t m)
     const bool hardwareCCMP = _saeMode && protected_frame && saeHardwareCCMP();
     uint32_t framelen = hlen + (protected_frame ? 8 : 0) + 8 + paylen + ((_saeMode && protected_frame && !hardwareCCMP) ? 8 : 0);
     struct sk_buff *skb = alloc_skb(framelen + 128, GFP_ATOMIC);
-    if (!skb) { mbuf_freem(m); return false; }
+    if (!skb) return -ENOMEM;
     skb_reserve(skb, 128);  /* TX descriptor headroom */
 
     /* 802.11 data header (ToDS: station -> AP) */
@@ -6183,17 +6275,16 @@ bool RTW88IEEE80211::txDataFrame(mbuf_t m)
         uint8_t *pay = (uint8_t *)skb_put(skb, paylen);
         if (mbuf_copydata(m, 14, paylen, pay) != 0) {
             kfree_skb(skb);
-            mbuf_freem(m);
-            return false;
+            return -EINVAL;
         }
     }
 
     if(hardwareCCMP) {
-        if(!_sae.prepareTx(skb->data,skb->len)){kfree_skb(skb);mbuf_freem(m);return false;}
+        if(!_sae.prepareTx(skb->data,skb->len)){kfree_skb(skb);return -EINVAL;}
         ++_saeHwTx;
     } else if (_saeMode && protected_frame) {
         memset(skb_put(skb,8),0,8);
-        if (!_sae.encrypt(skb->data,skb->len)) { kfree_skb(skb); mbuf_freem(m); return false; }
+        if (!_sae.encrypt(skb->data,skb->len)) { kfree_skb(skb); return -EINVAL; }
     }
     /* Route to the Best-Effort hardware ring with a BE qsel.  queue_mapping
      * picks the ring (ac_to_hwq[AC_BE] = RTW_TX_QUEUE_BE); priority becomes
@@ -6202,6 +6293,7 @@ bool RTW88IEEE80211::txDataFrame(mbuf_t m)
     skb_set_queue_mapping(skb, IEEE80211_AC_BE);
     skb->priority = 0;
     skb->protocol = cpu_to_be16(ethertype);
+    skb->enterprise_m4_ticket = m4Ticket;
 
     struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
     memset(info, 0, sizeof(*info));
@@ -6221,26 +6313,20 @@ bool RTW88IEEE80211::txDataFrame(mbuf_t m)
     if (protected_frame && (!_saeMode || hardwareCCMP))
         info->control.hw_key = _ptkConf;
 
-    struct ieee80211_tx_control ctrl = { .sta = _sta };
-    bool submitted = true;
-    if (__atomic_load_n(&_txBatchOwner, __ATOMIC_ACQUIRE) == rtw88_tx_thread_id()) {
-        /* Only aggregation-ready STA data defers the doorbell. EAPOL always
-         * kicks, including any earlier descriptors prepared in this scope. */
-        const bool defer = _txBaActive && qos && ethertype != ETH_P_PAE &&
-            __atomic_load_n(&_txBatchPending, __ATOMIC_RELAXED) < 31U;
-        submitted = rtw88_tx_batch_write(_hw, _sta, skb, !defer) == 0;
-        if (submitted && defer) {
+    const bool batchOwner = __atomic_load_n(&_txBatchOwner, __ATOMIC_ACQUIRE) == rtw88_tx_thread_id();
+    const bool defer = batchOwner && _txBaActive && qos && ethertype != ETH_P_PAE &&
+        __atomic_load_n(&_txBatchPending, __ATOMIC_RELAXED) < 31U;
+    const int result = rtw88_tx_batch_write(_hw, _sta, skb, !defer);
+    if (batchOwner) {
+        if (result == 0 && defer) {
             __atomic_add_fetch(&_txBatchPending, 1U, __ATOMIC_RELAXED);
             __atomic_add_fetch(&_txBatchFrames, 1U, __ATOMIC_RELAXED);
         } else {
             __atomic_store_n(&_txBatchPending, 0U, __ATOMIC_RELEASE);
             __atomic_add_fetch(&_txBatchFlushes, 1U, __ATOMIC_RELAXED);
         }
-    } else {
-        _hw->ops->tx(_hw, &ctrl, skb);
     }
-    mbuf_freem(m);
-    return submitted;
+    return result;
 }
 
 /* ------------------------------------------------------------------ */
