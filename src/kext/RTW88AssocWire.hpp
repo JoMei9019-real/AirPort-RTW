@@ -60,8 +60,8 @@ inline bool decode(const uint8_t *p, size_t n, Personal &out) {
         if (!keyLength || keyLength>63 || keyLength>n-76) return false;
         for(uint32_t i=0;i<keyLength;++i)if(!p[76+i])return false;
     } else {
-        if ((upper!=0 && upper!=8) || (upper==8 ? keyLength!=32 : keyLength!=0)) return false;
-        if (upper==8 && cipher!=6 && cipher!=7) return false;
+        if ((upper!=0 && upper!=8 && upper!=(4096|8)) || (upper ? keyLength!=32 : keyLength!=0)) return false;
+        if (upper && cipher!=6 && cipher!=7) return false;
     }
     for (uint32_t i=0;i<ssidLength;++i) if (!p[20+i]) return false;
     if (p[52]&1) return false; // A selected BSSID must be unicast (zero is allowed).

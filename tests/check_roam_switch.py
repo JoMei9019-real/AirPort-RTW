@@ -115,7 +115,8 @@ int main(){
  uint8_t sae[]={48,26,1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,8,0xc0,0,0,0,0,15,172,6};
  uint8_t mixed[]={48,30,1,0,0,15,172,4,1,0,0,15,172,4,2,0,0,15,172,2,0,15,172,8,0x80,0,0,0,0,15,172,6};
  assert(RTW88RoamSwitch::security(sae,sizeof(sae),true));
- assert(RTW88RoamSwitch::security(mixed,sizeof(mixed),true));
+ assert(!RTW88RoamSwitch::security(mixed,sizeof(mixed),true));
+ assert(RTW88RoamSwitch::security(mixed,sizeof(mixed),false));
  assert(!RTW88RoamSwitch::security(rsn,sizeof(rsn),true));
  assert(!RTW88RoamSwitch::security(sae,sizeof(sae),false));
  auto duplicate=std::vector<uint8_t>(sae,sae+sizeof(sae));duplicate.insert(duplicate.end(),sae,sae+sizeof(sae));
@@ -131,6 +132,8 @@ int main(){
  unsigned before=b.disconnects;
  assert(b.requestRoam(candidate.bssid,300001)==kIOReturnNotFound&&b._roamReason==RTW88RoamSwitch::TargetSecurity&&b.disconnects==before);
  memcpy(candidate.ies,mixed,sizeof(mixed));candidate.ies_len=sizeof(mixed);
+ assert(b.requestRoam(candidate.bssid,300001)==kIOReturnNotFound&&b.disconnects==before);
+ memcpy(candidate.ies,sae,sizeof(sae));candidate.ies_len=sizeof(sae);
  b._sae.pending=true;assert(b.checkRoam(candidate.bssid,300001)==kIOReturnNotReady);b._sae.pending=false;
  assert(b.requestRoam(candidate.bssid,300001)==0&&b._roamSwitch.sae&&b._saeMode);
  assert(!memcmp(b._roamSwitch.password,password,64)&&!memcmp(b._password,password,64));

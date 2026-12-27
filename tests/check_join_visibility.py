@@ -30,7 +30,7 @@ methods = ''.join(method(b, sig) for sig in (
     'bool RTW88IEEE80211::matchesSAETarget(',
     'bool RTW88IEEE80211::matchesSAEJoin(',
     'bool RTW88IEEE80211::matchesPSKPasswordJoin(',
-    'bool RTW88IEEE80211::bssOffersPSKOnly(',
+    'bool RTW88IEEE80211::preferPSK(',
     'bool RTW88IEEE80211::cachedJoinTargetReady(',
     'IOReturn RTW88IEEE80211::cmdConnect(',
     'IOReturn RTW88IEEE80211::cmdDisconnect()',
@@ -47,7 +47,7 @@ pre = r'''
 #include "RTW88MgmtValidation.hpp"
 #include "RTW88ChanWidth.hpp"
 #include "RTW88Enterprise.hpp"
-#include "RTW88WPA3.hpp"
+#include "RTW88RoamSwitch.hpp"
 #include "RTW88AssocWire.hpp"
 #include "RTW88Roaming.hpp"
 #include <cassert>
@@ -120,6 +120,9 @@ struct Delegate{unsigned assoc=0;void rtw88Event(int,void*){++assoc;}};
 '''
 declarations = r'''
 struct RTW88IEEE80211{
+ bool _ftEnabled=true;RTW88Personal::Selection _personal;RTW88FT::State _ft;
+ RTW88RoamSwitch::Transaction _roamSwitch;
+ uint32_t _deferredMenu=0,_ftAttempts=0;
  bool _associatedVisible=false,_powered=true,_connectCancelled=false,_disconnectVoluntary=false,_awdlOffChannel=false;
  bool _roamScanWorkerPending=false,_roamSwitchInternal=false,_manualScanAbort=false;
  uint64_t _rxNoiseSample=0;
@@ -146,7 +149,9 @@ struct RTW88IEEE80211{
  bool authenticationCancelled()const{return _connectCancelled;}
  int rawState()const{return _state;}bool associatedVisible()const{return _associatedVisible;}
  void roamTrace(const char*,unsigned=0){}void cancelRoamSwitch(){}
- void clearKeys(){_saeMode=false;}void releaseSta(){_sta=nullptr;}
+ bool retryPlainPSK(){return false;}bool finishFT(const uint8_t*,uint8_t,const RTW88FT::ManagementKey &){assert(false);return false;}
+ uint8_t _snonce[32]={},_anonce[32]={},_ptk[64]={};
+ void clearKeys(){_personal={};_ft={};_saeMode=false;}void releaseSta(){_sta=nullptr;}
  void clearAssocRsnIE(){_assocRsnIELen=0;}bool htAllowed(){return true;}void startTxAggregation(){}
  void clearDeferredJoin();
  void cancelAuthentication(){++drains;_connectCancelled=true;}
@@ -155,10 +160,10 @@ struct RTW88IEEE80211{
  void failJoin(const char*){++failures;_state=RTW88_STATE_IDLE;_associatedVisible=false;_connectCancelled=true;}
  void doDisconnect(){clearKeys();releaseSta();_state=RTW88_STATE_IDLE;_associatedVisible=false;_parent->setLinkStatus(kIONetworkLinkValid);}
  IOReturn cmdConnect(const char*,const char*,const uint8_t*,const uint8_t*,bool,bool=false,
-                     const RTW88AssocWire::StationAddress & = {});
- IOReturn cmdConnectSAE(const char*s,const char*p,const uint8_t*b,const RTW88AssocWire::StationAddress &station){
-  clearAssocRsnIE();return cmdConnect(s,p,nullptr,b,false,true,station);}
- bool bssOffersPSKOnly(const char*,const uint8_t*);
+                     const RTW88AssocWire::StationAddress & = {},uint32_t = 0);
+ IOReturn cmdConnectSAE(const char*s,const char*p,const uint8_t*b,const RTW88AssocWire::StationAddress &station,uint32_t upper){
+  clearAssocRsnIE();return cmdConnect(s,p,nullptr,b,false,true,station,upper);}
+ bool preferPSK(const char*,const uint8_t*,uint32_t upper=8);
  bool cachedJoinTargetReady(const char*,const uint8_t*,bool);
  bool matchesPendingJoin(const char*,const uint8_t*,const uint8_t*,bool=false)const;
  bool matchesSAETarget(const char*,const uint8_t*)const;bool matchesSAEJoin(const char*,const char*,const uint8_t*)const;
@@ -174,7 +179,9 @@ struct AirPortRTW{RTW88IEEE80211*_ieee80211;template<class...T>void setProperty(
  IOReturn handleSSID(bool,apple80211_ssid_data*);IOReturn handleSTATE(apple80211_state_data*);};
 '''
 cases = r'''
-RTW88BSS network(const char*s,unsigned id){RTW88BSS n={};strlcpy(n.ssid,s,sizeof(n.ssid));n.ssid_len=strlen(s);n.bssid[0]=2;n.bssid[5]=id;n.channel=6;n.rssi=-45;n.cipher=WLAN_CIPHER_SUITE_CCMP;return n;}
+RTW88BSS network(const char*s,unsigned id){RTW88BSS n={};strlcpy(n.ssid,s,sizeof(n.ssid));n.ssid_len=strlen(s);n.bssid[0]=2;n.bssid[5]=id;n.channel=6;n.rssi=-45;n.cipher=WLAN_CIPHER_SUITE_CCMP;
+ const uint8_t rsn[]={48,20,1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0};
+ memcpy(n.ies,rsn,sizeof(rsn));n.ies_len=sizeof(rsn);return n;}
 sk_buff response(RTW88IEEE80211&b,unsigned status=0){sk_buff s;s.data[0]=0x10;
  memcpy(s.data+4,b._macAddr,6);memcpy(s.data+10,b._targetBSS.bssid,6);memcpy(s.data+16,b._targetBSS.bssid,6);
  s.data[26]=status;s.data[28]=1;return s;}
@@ -218,6 +225,7 @@ int main(){
   RTW88IEEE80211 b;b._state=RTW88_STATE_SCANNING;b._manualScanChannelCount=39;
   RTW88BSS next=network("new",2);b._bssList=&next;next.observedMs=6500;next.last_seen_scan=7;
   memcpy(next.ies,transition,sizeof(transition));next.ies_len=sizeof(transition);
+  if(sae){next.ies[19]=8;next.ies[23]=9;}
   ieee80211_channel channel;SupportedBand band{&channel,1};b.hw.wiphy_.bands[0]=&band;
   assert(!b.cachedJoinTargetReady("new",nullptr,sae));assert(!b.cachedJoinTargetReady("other",next.bssid,sae));
   assert(b.cachedJoinTargetReady("new",next.bssid,sae));
@@ -241,7 +249,7 @@ int main(){
   RTW88IEEE80211 b;b._targetBSS=network("old",1);b._saeMode=oldSAE;
   b._state=scanning?RTW88_STATE_SCANNING:RTW88_STATE_CONNECTED;b._associatedVisible=!scanning;b.parent.up=!scanning;
   RTW88BSS next=network("iot",2);memcpy(next.ies,psk,sizeof(psk));next.ies_len=sizeof(psk);next.akm=0xfac02;b._bssList=&next;
-  AirPortRTW a{&b};assert(b.bssOffersPSKOnly("iot",nullptr));assert(a.handleMenuSAE(request)==0);
+  AirPortRTW a{&b};assert(b.preferPSK("iot",nullptr));assert(a.handleMenuSAE(request)==0);
   if(scanning){assert(b._deferredConnectPending&&!b._deferredSAE);b._state=RTW88_STATE_IDLE;b.resumeDeferredJoin();}
   assert(b._state==RTW88_STATE_AUTHENTICATING&&!b._saeMode&&!b._pmkProvided&&!strcmp(b._password,"password"));
   queries(b,false,APPLE80211_S_AUTH);unsigned before=scheduled;
@@ -250,20 +258,29 @@ int main(){
   b._state=RTW88_STATE_ASSOCIATING;b._sta=&b.sta;auto s=response(b);b.processAssocResponse(&s);
   queries(b,false,APPLE80211_S_ASSOC);assert(!b.parent.up&&b._state==RTW88_STATE_HANDSHAKING);
   assert(b.cmdDisconnect()==0);
-  // A transition target with the same password request must still use SAE.
+  // Beta 1 uses PSK on the same transition target, even on a saved SAE profile.
   memcpy(next.ies,transition,sizeof(transition));next.ies_len=sizeof(transition);
-  assert(!b.bssOffersPSKOnly("iot",nullptr));assert(a.handleMenuSAE(request)==0&&b._saeMode);
+  for(unsigned upper:{8u,4096u,4104u}){
+   auto req=request;req.upper=upper;
+   assert(b.preferPSK("iot",nullptr,upper));assert(a.handleMenuSAE(req)==0&&!b._saeMode);
+   assert(b._personal.mixed&&b._personal.akm==RTW88Enterprise::Psk&&b._assocRsnIE[19]==2);
+   assert(b.cmdDisconnect()==0);
+  }
  }
  // Explicit SAE never falls back on a WPA2-only target, and an ambiguous
- // SSID containing a transition BSS never qualifies as PSK-only.
+ // SSID with a transition BSS selects the verified target.
  {RTW88IEEE80211 b;RTW88BSS plain=network("iot",2),mixed=network("iot",3);
   memcpy(plain.ies,psk,sizeof(psk));plain.ies_len=sizeof(psk);b._bssList=&plain;AirPortRTW a{&b};
   request.upper=4096;assert(a.handleMenuSAE(request)==kIOReturnNotFound&&b._state==RTW88_STATE_IDLE);
   request.upper=8;memcpy(mixed.ies,transition,sizeof(transition));mixed.ies_len=sizeof(transition);plain.next=&mixed;
-  assert(!b.bssOffersPSKOnly("iot",nullptr));assert(a.handleMenuSAE(request)==0&&b._saeMode&&b._targetBSS.bssid[5]==3);
-  assert(b.bssOffersPSKOnly("iot",plain.bssid));assert(!b.bssOffersPSKOnly("missing",nullptr));
+  RTW88BSS pure=network("iot",4);memcpy(pure.ies,psk,sizeof(psk));pure.ies_len=sizeof(psk);
+  pure.ies[19]=8;pure.ies[20]=192;pure.next=&plain;b._bssList=&pure;
+  assert(!b.preferPSK("iot",pure.bssid,4096));
+  assert(b.preferPSK("iot",nullptr,4096));
+  assert(b.preferPSK("iot",nullptr));assert(a.handleMenuSAE(request)==0&&!b._saeMode&&b._targetBSS.bssid[5]==3);
+  assert(b.preferPSK("iot",plain.bssid));assert(!b.preferPSK("missing",nullptr));
   auto shortKey=request;shortKey.keyLength=7;memcpy(shortKey.bssid,plain.bssid,6);
-  assert(a.handleMenuSAE(shortKey)==kIOReturnBadArgument&&b._saeMode);
+  assert(a.handleMenuSAE(shortKey)==kIOReturnBadArgument&&!b._saeMode);
  }
  for(bool sae:{false,true}){
   RTW88IEEE80211 b;b._targetBSS=network("old",1);b._state=RTW88_STATE_CONNECTED;b._associatedVisible=true;b.parent.up=true;
@@ -271,6 +288,7 @@ int main(){
   RTW88BSS next=network("new",2);b._bssList=&next;uint8_t pmk[32]={};
   const uint8_t transition[]={48,30,1,0,0,15,172,4,1,0,0,15,172,4,2,0,0,15,172,2,0,15,172,8,128,0,0,0,0,15,172,6};
   memcpy(next.ies,transition,sizeof(transition));next.ies_len=sizeof(transition);
+  if(sae){next.ies[19]=8;next.ies[23]=9;}
   assert(b.cmdConnect("new",sae?"password":nullptr,sae?nullptr:pmk,next.bssid,false,sae)==0);
   assert(b._saeMode==sae);
   queries(b,false,APPLE80211_S_AUTH);assert(!b.parent.up);
@@ -306,7 +324,8 @@ int main(){
 with tempfile.TemporaryDirectory() as directory:
     p = Path(directory)
     (p / 'test.cpp').write_text(pre + records + declarations + methods + cases)
+    subprocess.run([os.environ.get('CC','cc'),'-fsanitize=address,undefined','-c',str(root/'experimental/wpa3/rtw80211/sae/rtw_sae_crypto.c'),'-o',str(p/'crypto.o')],check=True)
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-fsanitize=address,undefined',
                     '-fno-omit-frame-pointer', '-I' + str(root / 'src/kext'),
-                    str(p / 'test.cpp'), '-o', str(p / 'test')], check=True)
+                    str(p / 'test.cpp'), str(p/'crypto.o'),'-o',str(p/'test')], check=True)
     subprocess.run([str(p / 'test')], check=True, env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'})

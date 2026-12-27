@@ -1,8 +1,8 @@
-AirPort-RTW 1.3.2 Beta 1 - supported boot arguments
+AirPort-RTW 1.4.0 Beta 1 - supported boot arguments
 ==========================================
 
 No AirPort-RTW boot argument is required for normal use.
-These are the five driver-specific arguments read by this kext.
+These are the six driver-specific arguments read by this kext.
 
 How to use them
 ---------------
@@ -11,12 +11,17 @@ Go to NVRAM > Add > 7C436110-AB2A-4BBB-A880-FE41995C9F82 > boot-args.
 Append the desired argument, separated from your existing arguments by a
 space. Save and restart. Keep your existing boot arguments.
 To undo a change, remove that argument and restart.
-Use the spelling shown below; the four switches take no value. The optional
+Use the spelling shown below; the five switches take no value. The optional
 country argument takes a two-letter code, such as rtwcc=DE for Germany.
 
 -rtwnoautoroam
   Turns off automatic AP switching. Normal Wi-Fi connections still work.
   Default without this argument: automatic roaming is enabled.
+
+-rtwnoft
+  Disables experimental 802.11r FT-PSK. Ordinary roaming remains available
+  when PSK is offered. FT-only access points need FT enabled.
+  Keep automatic roaming enabled when testing automatic FT switches.
 
 -rtwsaeswccmp
   Uses software pairwise CCMP encryption for WPA3 instead of the card's
@@ -33,7 +38,7 @@ country argument takes a two-letter code, such as rtwcc=DE for Germany.
   Default: use the driver's normal scan selection and fallback.
 
 -rtwnoawdlhop
-  AWDL off-channel hopping is disabled by default in 1.3.2 Beta 1,
+  AWDL off-channel hopping is disabled by default in 1.4.0 Beta 1,
   including during idle discovery. Existing configurations may keep this
   argument. Same-channel AWDL, ordinary Wi-Fi and roaming remain available.
   AirDrop and full Continuity are not supported by this release.
@@ -50,4 +55,5 @@ existing boot-args. Avoid enabling all diagnostic switches together: change
 one option at a time so you can tell which one affects the problem.
 
 Other OpenCore, macOS and dependency-kext arguments are outside this list.
-There is no driver boot argument that guarantees WPA3 on every auto-join.
+Mixed WPA2/WPA3 access points use WPA2 only in this test build.
+WPA3-only networks keep SAE. No boot argument changes that policy.

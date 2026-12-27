@@ -12,7 +12,7 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '1.3.2'
+VERSION = '1.4.0'
 BUILD = VERSION + '-beta.1'
 NOTICES = {
     'LICENSE': 'GPL-2.0.txt',

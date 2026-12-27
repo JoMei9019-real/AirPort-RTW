@@ -31,13 +31,13 @@ assert 'resetRoamingState();' in method('void RTW88IEEE80211::clearKeys()')
 assert 'handleRoamingAction(skb->data, skb->len' in method('void RTW88IEEE80211::processRxMgmt(')
 assert '_roamingAssistEnabled = false' in header
 assert 'roaming && roaming->isTrue()' in controller
-assert 'setProperty("ROAM_R_FT_ENABLED", kOSBooleanFalse)' in controller
+assert 'setProperty("ROAM_R_FT_ENABLED", ftEnabled?kOSBooleanTrue:kOSBooleanFalse)' in controller
 assoc = method('bool RTW88IEEE80211::buildAssocReq(')
 assert 'if (requestRrm || _rm.advertised) cap |= 0x1000' in assoc
 assert '(_rm.advertised?0x70:0)' in assoc
 assert 'roamCaps.neighborReport && managementSupported' in assoc
-assert 'managementSupported=_saeMode || !roamCaps.pmfRequired' in assoc
-assert 'WLAN_EID_MOBILITY_DOMAIN' not in assoc and 'WLAN_EID_FAST_BSS_TRANSITION' not in assoc
+assert 'managementSupported=_saeMode || _personal.pmf || !roamCaps.pmfRequired' in assoc
+assert '_personal.md' in assoc and '_ft.request(' in assoc
 diag = controller[controller.index('void AirPortRTW::diagnosticsTimerFired('):
                   controller.index('void AirPortRTW::waitForDiagnosticsIdle()')]
 assert diag.index('!__atomic_load_n(&self->_pmTransition') < diag.index('->roamingTick(')
@@ -45,6 +45,7 @@ assert diag.index('->roamingTick(') < diag.index('__atomic_store_n(&self->_diagn
 pre = r'''
 #include "RTW88Roaming.hpp"
 #include "RTW88RRM.hpp"
+#include "RTW88FT.hpp"
 #include "RTW88Lifecycle.hpp"
 #include <cassert>
 #include <cstdio>
@@ -87,7 +88,8 @@ struct RTW88IEEE80211 {
  void roamTrace(const char*,uint32_t=0){}
  bool _roamingAssistEnabled=false,_roamingCapsValid=false;
  bool _powered=true,_associatedVisible=true,_awdlOffChannel=false;
- bool _saeMode=false,_forceSoftwareScan=false;
+ RTW88Personal::Selection _personal;RTW88FT::State _ft;
+ bool _saeMode=false,_forceSoftwareScan=false,_ftEnabled=true;
  bool saeHardwareCCMP()const{return false;}
  unsigned _saeHwTx=0,_saeHwRx=0,_saeSwRx=0,_saeRxRejected=0,_txBaAttempts=0,_txBaLastStatus=0xffff;
  struct {bool authorized=true,pending=false;} _sae;

@@ -275,7 +275,7 @@ public:
                               uint32_t ssidCount);
     IOReturn  cmdConnect(const char *ssid, const char *password, const uint8_t *pmk = nullptr,
                          const uint8_t *bssid = nullptr, bool externalSupplicant = false, bool sae = false,
-                         const RTW88AssocWire::StationAddress &station = {});
+                         const RTW88AssocWire::StationAddress &station = {}, uint32_t menuUpper = 0);
     IOReturn  cmdInstallExternalKey(bool pairwise, uint8_t keyidx, uint32_t cipher,
                                     const uint8_t *key, uint8_t key_len);
     bool      externalKeysReady() const { return _enterprise ? _enterpriseAuthorized :
@@ -293,10 +293,17 @@ public:
     IOReturn applyCountryCode(const char alpha2[2], RTW88Regd::Stats *outStats = nullptr);
     IOReturn copyChannels(RTW88Channel *out, uint32_t capacity, uint32_t *count);
     IOReturn cmdConnectSAE(const char *, const char *, const uint8_t *,
-                          const RTW88AssocWire::StationAddress &station = {});
+                          const RTW88AssocWire::StationAddress &station = {}, uint32_t menuUpper = 0);
     unsigned saeStage() const { return _sae.stage; }
     unsigned saeError() const { return _sae.error; }
     unsigned saeRejectionStatus() const;
+    void enableFT(bool on){_ftEnabled=on;}
+    unsigned personalAKM() const { return _personal.akm & 255; }
+    bool personalPMF() const { return _personal.pmf; }
+    bool personalMixed() const { return _personal.mixed; }
+    unsigned ftAttempts() const {return _ftAttempts;}
+    unsigned ftSuccess() const {return _ftSuccess;}
+    unsigned ftFallbacks() const {return _ftFallbacks;}
     bool saeActive() const { return _saeMode; }
     bool joinCancelled() const { return authenticationCancelled(); }
     bool saeHardwareCCMP() const;
@@ -308,7 +315,7 @@ public:
     bool matchesSAEJoin(const char *,const char *,const uint8_t *) const;
     bool matchesPSKPasswordJoin(const char *,const char *,const uint8_t *) const;
     bool bssOffersSAE(const char *,const uint8_t *);
-    bool bssOffersPSKOnly(const char *,const uint8_t *);
+    bool preferPSK(const char *,const uint8_t *,uint32_t);
     IOReturn  cmdDisconnect();
     IOReturn  cmdPowerOn();
     IOReturn  cmdPowerOff();
@@ -440,6 +447,15 @@ private:
     bool wpa3TxMgmt(const uint8_t *, uint32_t);
     void clearWPA3();
     RTW88WPA3::Session _sae;
+    RTW88Personal::Selection _personal;
+    RTW88FT::State _ft;
+    bool _ftEnabled=true;
+    uint32_t _deferredMenu=0;
+    uint32_t _ftAttempts=0,_ftSuccess=0,_ftFallbacks=0;
+    bool retryPlainPSK();
+    void receiveFTAuth(const uint8_t *,size_t);
+    bool sendFTAuth();
+    bool finishFT(const uint8_t *,uint8_t,const RTW88FT::ManagementKey &);
     bool _saeMode = false, _deferredSAE = false;
     /* WPA2 4-way handshake */
     void      handleEAPOL(const uint8_t *data, uint32_t len);
