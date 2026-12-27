@@ -23,6 +23,14 @@ NOTICES = {
 }
 
 
+def verify_boot_args(boot_args):
+    source = (ROOT / 'src/kext/AirPortRTW.cpp').read_text()
+    parsed = set(re.findall(r'PE_parse_boot_argn\("([^"]+)"', source))
+    documented = set(re.findall(r'^(-?rtw[a-z0-9]+)$', boot_args, re.M))
+    expected = {'-rtwnoautoroam', '-rtwnoft', '-rtwnoawdlhop', '-rtwsaeswccmp', '-rtwswscan', 'rtwcc'}
+    assert parsed == documented == expected, (parsed, documented, expected)
+
+
 def verify(path):
     with zipfile.ZipFile(path) as archive:
         assert archive.testzip() is None, 'Damaged release ZIP'
@@ -48,11 +56,8 @@ def verify(path):
             assert archive.read('AirPortRTW.kext/Contents/Resources/Notices/' + name)
         boot_args = archive.read('BOOT-ARGS.txt').decode('utf-8')
         assert boot_args.startswith(f'AirPort-RTW {VERSION} Beta 1 - ')
-        source = (ROOT / 'src/kext/AirPortRTW.cpp').read_text()
-        parsed = set(re.findall(r'PE_parse_boot_argn\("([^"]+)"', source))
-        documented = set(re.findall(r'^(-?rtw[a-z0-9]+)$', boot_args, re.M))
-        assert parsed == documented and len(parsed) == 5, (parsed, documented)
-    print('PASS: release ZIP contains only AirPortRTW.kext and BOOT-ARGS.txt; version, architecture, modes, notices and all five arguments verified')
+        verify_boot_args(boot_args)
+    print('PASS: release ZIP contains only AirPortRTW.kext and BOOT-ARGS.txt; version, architecture, modes, notices and all six arguments verified')
 
 
 def package(kext, output):
