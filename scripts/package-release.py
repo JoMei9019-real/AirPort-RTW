@@ -12,7 +12,8 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '1.3.1'
+VERSION = '1.3.2'
+BUILD = VERSION + '-beta.1'
 NOTICES = {
     'LICENSE': 'GPL-2.0.txt',
     'NOTICE.md': 'NOTICE.md',
@@ -32,13 +33,13 @@ def verify(path):
         assert not any(name.lower().endswith(('.zip', '.tar', '.gz')) for name in names)
         info = plistlib.loads(archive.read('AirPortRTW.kext/Contents/Info.plist'))
         assert info['CFBundleVersion'] == info['CFBundleShortVersionString'] == VERSION
-        assert info['CFBundleGetInfoString'] == f'AirPortRTW {VERSION}'
+        assert info['CFBundleGetInfoString'] == f'AirPortRTW {VERSION} Beta 1'
         binary_name = 'AirPortRTW.kext/Contents/MacOS/AirPortRTW'
         binary = archive.read(binary_name)
         assert struct.unpack_from('<II', binary) == (0xfeedfacf, 0x1000007), 'Expected thin x86_64 Mach-O'
         assert VERSION.encode() + b'\0' in binary
-        assert b'1.3.1-beta' not in binary.lower()
-        assert b' (AirPortRTW ' + VERSION.encode() + b')' in binary
+        assert BUILD.encode() + b'\0' in binary
+        assert b' (AirPortRTW ' + BUILD.encode() + b')' in binary
         assert b'RX_QOS_HT_CONTROL_FRAMES' in binary
         for key in (b'TX_QUEUE_CAPACITY_TARGET', b'TX_QUEUE_PEAK', b'TX_GATE_DEPTH_CHECKS', b'TX_START_CALLS'):
             assert key in binary, key
@@ -46,12 +47,12 @@ def verify(path):
         for name in NOTICES.values():
             assert archive.read('AirPortRTW.kext/Contents/Resources/Notices/' + name)
         boot_args = archive.read('BOOT-ARGS.txt').decode('utf-8')
-        assert boot_args.startswith(f'AirPort-RTW {VERSION} - ') and 'beta' not in boot_args.lower()
+        assert boot_args.startswith(f'AirPort-RTW {VERSION} Beta 1 - ')
         source = (ROOT / 'src/kext/AirPortRTW.cpp').read_text()
         parsed = set(re.findall(r'PE_parse_boot_argn\("([^"]+)"', source))
-        documented = set(re.findall(r'^(-rtw[a-z0-9]+)$', boot_args, re.M))
-        assert parsed == documented and len(parsed) == 4, (parsed, documented)
-    print('PASS: release ZIP contains only AirPortRTW.kext and BOOT-ARGS.txt; version, architecture, modes, notices and all four arguments verified')
+        documented = set(re.findall(r'^(-?rtw[a-z0-9]+)$', boot_args, re.M))
+        assert parsed == documented and len(parsed) == 5, (parsed, documented)
+    print('PASS: release ZIP contains only AirPortRTW.kext and BOOT-ARGS.txt; version, architecture, modes, notices and all five arguments verified')
 
 
 def package(kext, output):
@@ -86,7 +87,7 @@ def package(kext, output):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kext', type=Path, default=ROOT / 'build/out/AirPortRTW.kext')
-    parser.add_argument('--output', type=Path, default=ROOT / (f'build/AirPortRTW-{VERSION}.zip'))
+    parser.add_argument('--output', type=Path, default=ROOT / (f'build/AirPortRTW-{BUILD}.zip'))
     parser.add_argument('--verify', type=Path, help='Verify an existing ZIP without packaging')
     args = parser.parse_args()
     if args.verify:

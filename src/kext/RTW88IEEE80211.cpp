@@ -3,6 +3,8 @@
 // RTW88IEEE80211.cpp — 802.11 state machine
 
 #include "RTW88Enterprise.hpp"
+#include "RTW88Regd.hpp"
+#include "RTW88ChanWidth.hpp"
 #include "RTW88IEEE80211.hpp"
 #include "RTW88AWDLProtocol.hpp"
 #include "RTW88MgmtValidation.hpp"
@@ -443,7 +445,10 @@ static bool eapol_mic_ok(const uint8_t kck[16], const uint8_t *eapol,
     uint8_t mic[20];
     kern_hmac_sha1(kck, 16, tmp, eapol_len, mic);
     IOFree(tmp, eapol_len);
-    return memcmp(rx_mic, mic, sizeof(rx_mic)) == 0;
+    uint8_t diff = 0;
+    for (size_t i = 0; i < sizeof(rx_mic); ++i)
+        diff |= (uint8_t)(rx_mic[i] ^ mic[i]);
+    return diff == 0;
 }
 
 static bool extract_gtk_from_kde(const uint8_t *key_data, uint16_t key_data_len,
@@ -861,7 +866,9 @@ IOReturn RTW88IEEE80211::start()
         IOLog("rtw88: unknown PCI device %04x — cannot probe\n", _pcidev->device);
         return kIOReturnUnsupported;
     }
-    _rxNoiseSupported = chip == &rtw8821c_hw_spec;
+    _rxNoiseSupported = chip == &rtw8821c_hw_spec ||
+                        chip == &rtw8822c_hw_spec ||
+                        chip == &rtw8822b_hw_spec;
     RTW88_STAGE("chip matched: device=%04x", _pcidev->device);
 
     const struct pci_device_id fake_id = {
@@ -1934,16 +1941,17 @@ void RTW88IEEE80211::processScanResult(struct sk_buff *skb)
                bss->ssid_len==e->ssid_len && !memcmp(bss->ssid,e->ssid,bss->ssid_len) &&
                (bss->capabilities&3)==1)
                 bss->beaconObservedMs=e->beaconObservedMs;
-            if (!ssidNamed && bss->beacon_named && bss->ssid_len) {
+            if (!ssidNamed && bss->ssid_len) {
                 static uint32_t sBlankSsidKept;
                 uint32_t c = ++sBlankSsidKept;
                 rtw88RestoreSsidIe(bss);
                 if ((c & (c - 1)) == 0)
-                    IOLog("rtw88: scan blank SSID from named BSS %02x:%02x:%02x:%02x:%02x:%02x "
-                          "stype=0x%02x; kept known SSID (count=%u)\n",
+                    IOLog("rtw88: scan blank SSID from known BSS %02x:%02x:%02x:%02x:%02x:%02x "
+                          "stype=0x%02x beacon_named=%u; kept known SSID (count=%u)\n",
                           bss->bssid[0], bss->bssid[1], bss->bssid[2], bss->bssid[3],
                           bss->bssid[4], bss->bssid[5],
-                          le16_to_cpu(hdr->frame_control) & 0x00f0, c);
+                          le16_to_cpu(hdr->frame_control) & 0x00f0,
+                          (unsigned)bss->beacon_named, c);
             }
             /* A probe response has no TIM. Keep the TIM learned from this
              * BSS's named beacons so the cached list still reads as a beacon.
@@ -2527,25 +2535,56 @@ void RTW88IEEE80211::txStatus(struct sk_buff *skb)
           (info->flags & IEEE80211_TX_STAT_ACK) ? "ACK" : "NO ACK");
 }
 
-/*
- * Pick the operating channel width for the connection and program it into
- * hw->conf.chandef (consumed by rtw_set_channel via connect_hw_setup).
- *
- * We parse the AP's HT Operation (EID 61) and VHT Operation (EID 192) from the
- * cached beacon IEs to learn the BSS width, then cap to what the chip supports
- * (from its band caps).  Without this the link is pinned to 20 MHz — e.g. an
- * 80 MHz VHT AP gives 173 Mbps (20 MHz MCS8) instead of 866 Mbps (80 MHz MCS9).
- * TKIP links stay 20 MHz (HT disallowed — see htAllowed()).
- */
+void RTW88IEEE80211::getCoexSnapshot(struct rtw88_coex_snapshot *out) const
+{
+    rtw88_get_coex_snapshot(out);
+}
+
+// Use the same hardware and channel restrictions for negotiation and both
+// Apple channel reports. A bonded block must exist in the active band table.
+struct RTW88Widths { bool plus, minus, wide; };
+
+static RTW88Widths rtw88ChannelWidths(const ieee80211_supported_band *band,
+                                      const ieee80211_channel *primary)
+{
+    RTW88Widths result{};
+    if (!band || !primary || !band->ht_cap.ht_supported ||
+        !(band->ht_cap.cap & IEEE80211_HT_CAP_SUP_WIDTH_20_40) ||
+        (primary->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_OFDM)))
+        return result;
+    const bool five = band->band == NL80211_BAND_5GHZ;
+    const int ch = primary->hw_value;
+    auto allowed = [band](int number, unsigned blocked) {
+        for (int i = 0; i < band->n_channels; ++i) {
+            const auto &c = band->channels[i];
+            if (c.hw_value == number)
+                return !(c.flags & (blocked | IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_OFDM));
+        }
+        return false;
+    };
+    result.plus = RTW88ChanWidth::validHt40(ch, five, 1) &&
+        !(primary->flags & IEEE80211_CHAN_NO_HT40PLUS) &&
+        allowed(ch + 4, IEEE80211_CHAN_NO_HT40MINUS);
+    result.minus = RTW88ChanWidth::validHt40(ch, five, 3) &&
+        !(primary->flags & IEEE80211_CHAN_NO_HT40MINUS) &&
+        allowed(ch - 4, IEEE80211_CHAN_NO_HT40PLUS);
+    if (!five || !band->vht_cap.vht_supported || !(result.plus || result.minus))
+        return result;
+    const int center = RTW88ChanWidth::vht80Center(ch);
+    if (!center) return result;
+    for (int offset = -6; offset <= 6; offset += 4)
+        if (!allowed(center + offset, IEEE80211_CHAN_NO_80MHZ)) return result;
+    result.wide = true;
+    return result;
+}
+
 void RTW88IEEE80211::setConnectedChandef(struct ieee80211_channel *chan)
 {
     _hw->conf.chandef.chan         = chan;
     _hw->conf.chandef.width        = NL80211_CHAN_WIDTH_20_NOHT;
     _hw->conf.chandef.center_freq1 = chan->center_freq;
     _connChanWidth = 20;
-
-    if (!htAllowed())
-        return;
+    _connCenterFreq1 = chan->center_freq;
 
     enum nl80211_band bnd =
         (_targetBSS.channel > 14) ? NL80211_BAND_5GHZ : NL80211_BAND_2GHZ;
@@ -2553,46 +2592,33 @@ void RTW88IEEE80211::setConnectedChandef(struct ieee80211_channel *chan)
         (_hw->wiphy) ? _hw->wiphy->bands[bnd] : nullptr;
     if (!sb) return;
 
-    bool chip40 = (sb->ht_cap.cap & IEEE80211_HT_CAP_SUP_WIDTH_20_40) != 0;
-    bool chip80 = chip40 && bnd == NL80211_BAND_5GHZ && sb->vht_cap.vht_supported;
-
-    /* Parse HT/VHT Operation from the cached beacon IEs. */
-    int     sco        = 0;      /* HT secondary-channel offset: 1=above 3=below */
-    bool    htStaWidth = false;  /* HT "STA Channel Width" (40 MHz allowed)      */
-    int     vhtWidth   = 0;      /* VHT op channel width: >=1 means 80 MHz        */
-    uint8_t vhtSeg0    = 0;      /* VHT center-frequency segment 0 (center chan)  */
-    const uint8_t *ies = _targetBSS.ies;
-    uint16_t ielen     = _targetBSS.ies_len;
-    for (uint16_t i = 0; i + 2 <= ielen; ) {
-        uint8_t id = ies[i], len = ies[i + 1];
-        if ((uint32_t)i + 2 + len > ielen) break;
-        const uint8_t *d = ies + i + 2;
-        if (id == WLAN_EID_HT_OPERATION && len >= 2) {
-            sco        = d[1] & 0x03;
-            htStaWidth = (d[1] & 0x04) != 0;
-        } else if (id == WLAN_EID_VHT_OPERATION && len >= 3) {
-            vhtWidth = d[0];
-            vhtSeg0  = d[1];
-        }
-        i += 2 + len;
+    const bool is5GHz = (bnd == NL80211_BAND_5GHZ);
+    const auto widths = rtw88ChannelWidths(sb, chan);
+    RTW88ChanWidth::Ops ops {};
+    RTW88ChanWidth::parseOps(_targetBSS.ies, _targetBSS.ies_len, ops);
+    if (_assocOps.hasHtOp) {
+        ops.hasHtOp = true;
+        ops.htStaWidth = _assocOps.htStaWidth;
+        ops.sco = _assocOps.sco;
     }
-
-    /* 40 MHz (HT). */
-    if (chip40 && htStaWidth && (sco == 1 || sco == 3)) {
-        _connChanWidth = 40;
-        _hw->conf.chandef.width = NL80211_CHAN_WIDTH_40;
-        _hw->conf.chandef.center_freq1 =
-            (uint32_t)((int)chan->center_freq + (sco == 1 ? 10 : -10));
+    if (_assocOps.hasVhtOp) {
+        ops.hasVhtOp = true;
+        ops.vhtWidth = _assocOps.vhtWidth;
+        ops.vhtSeg0 = _assocOps.vhtSeg0;
     }
+    const bool chip40 = (ops.sco == 1 && widths.plus) || (ops.sco == 3 && widths.minus);
+    const auto res = RTW88ChanWidth::resolve(_targetBSS.channel, chan->center_freq,
+        is5GHz, htAllowed(), chip40, widths.wide, ops);
 
-    /* 80 MHz (VHT) — overrides 40 when the AP runs an 80 MHz BSS.  width==1 is
-     * the 80/160/80+80 indicator; seg0 is the 80 MHz center either way, so we
-     * use it and cap to 80 (the chip's max).  Deprecated width 2/3 are ignored. */
-    if (chip80 && vhtWidth == 1 && vhtSeg0 != 0) {
-        _connChanWidth = 80;
+    _connChanWidth = res.widthMHz;
+    _connCenterFreq1 = res.centerFreq1;
+    _hw->conf.chandef.center_freq1 = res.centerFreq1;
+    if (res.widthMHz == 80)
         _hw->conf.chandef.width = NL80211_CHAN_WIDTH_80;
-        _hw->conf.chandef.center_freq1 = (uint32_t)(5000 + 5 * vhtSeg0);
-    }
+    else if (res.widthMHz == 40)
+        _hw->conf.chandef.width = NL80211_CHAN_WIDTH_40;
+    else
+        _hw->conf.chandef.width = NL80211_CHAN_WIDTH_20_NOHT;
 
     /* Channel telemetry stays in IORegistry; avoid per-transition console spam. */
 }
@@ -2730,7 +2756,7 @@ void RTW88IEEE80211::scanDone(bool aborted, bool manual)
         /* A background CoreWiFi scan can leave an unassociated radio on its
          * final scan channel. If AWDL owns the idle PHY, return it to the AWDL
          * home/master channel before notifying IO80211 that scan completed. */
-        if (returnState == RTW88_STATE_IDLE && _awdlReceiveMode && _awdlChannel) {
+        if (returnState == RTW88_STATE_IDLE && _awdlReceiveMode && _awdlChannel && !_awdlHopsDisabled) {
             IOReturn awdlRestore = setAWDLChannel(_awdlChannel);
             if (awdlRestore != kIOReturnSuccess)
                 IOLog("rtw88: AWDL channel restore after scan failed 0x%x\n", awdlRestore);
@@ -2758,6 +2784,8 @@ void RTW88IEEE80211::scanDone(bool aborted, bool manual)
     if (manual) {
         _manualScanAbort = false;
         _manualScanChannelCount = 0;
+        _scanDirectSsidCount = 0;
+        _scanDirectConnectedAllowed = false;
     }
     if (_powered && _state == RTW88_STATE_CONNECTED && _parent) _parent->scanTxReady();
     /* Complete the Apple scan transaction first.  If ASSOCIATE arrived while
@@ -2792,8 +2820,8 @@ void RTW88IEEE80211::resumeDeferredJoin()
                                       pmkValid ? pmk : nullptr,
                                       bssidValid ? bssid : nullptr,
                                       externalSupplicant, sae, station);
-        IOLog("rtw88: deferred ASSOCIATE after scan ret=0x%x ssid=%s\n",
-              joinRet, ssid);
+        IOLog("rtw88: deferred ASSOCIATE after scan ret=0x%x ssid_len=%u\n",
+              joinRet, (unsigned)strnlen(ssid, 32));
         bzero(pmk, sizeof(pmk));
         bzero(password, sizeof(password));
         if (joinRet != kIOReturnSuccess) failJoin("deferred-connect");
@@ -2802,15 +2830,33 @@ void RTW88IEEE80211::resumeDeferredJoin()
 
 IOReturn RTW88IEEE80211::cmdScan(uint16_t roamChannel)
 {
+    return startScanInternal(roamChannel, nullptr, nullptr, 0);
+}
+
+IOReturn RTW88IEEE80211::cmdScanDirected(const char (*ssids)[33], const uint8_t *ssidLens,
+                                          uint32_t ssidCount)
+{
+    return startScanInternal(0, ssids, ssidLens, ssidCount);
+}
+
+IOReturn RTW88IEEE80211::startScanInternal(uint16_t roamChannel,
+                                            const char (*ssids)[33],
+                                            const uint8_t *ssidLens,
+                                            uint32_t ssidCount)
+{
     _awdlPreparedChannel = 0;
     /* Ordinary CoreWiFi background scans remain cache-only. Explicit roam
      * discovery is bounded, returns home between channels, and scans every
      * DFS/no-IR channel passively. DISABLED is always authoritative. */
     const bool discovery=roamChannel==RTW88RoamSwitch::DiscoveryChannel;
+    const bool hasDirected = ssids && ssidLens && ssidCount > 0 && !roamChannel && !_rm.scanOwned;
     const bool targeted = roamChannel && _state == RTW88_STATE_CONNECTED &&
         roamingActionsReady() && !_roamSwitch.phase && !_manualScanChannelCount &&
         !__atomic_load_n(&_authenticationWorkerActive, __ATOMIC_ACQUIRE);
-    if (_state != RTW88_STATE_IDLE && !targeted) {
+    const bool connectedDirected = hasDirected && ssidCount == 1 && _state == RTW88_STATE_CONNECTED &&
+        !_roamSwitch.phase && !_manualScanChannelCount &&
+        !__atomic_load_n(&_authenticationWorkerActive, __ATOMIC_ACQUIRE);
+    if (_state != RTW88_STATE_IDLE && !targeted && !connectedDirected) {
         IOLog("rtw88: physical scan busy state=%u\n", (unsigned)_state);
         return kIOReturnBusy;
     }
@@ -2827,6 +2873,31 @@ IOReturn RTW88IEEE80211::cmdScan(uint16_t roamChannel)
             b->last_seen_scan = 1;
     }
     IOLockUnlock(_bssLock);
+
+    bzero(_scanDirectSsids, sizeof(_scanDirectSsids));
+    bzero(_scanDirectSsidLens, sizeof(_scanDirectSsidLens));
+    _scanDirectSsidCount = 0;
+    _scanDirectConnectedAllowed = false;
+    if (hasDirected && (returnState == RTW88_STATE_IDLE || connectedDirected)) {
+        for (uint32_t i = 0; i < ssidCount && _scanDirectSsidCount < 16; ++i) {
+            const uint8_t slen = ssidLens[i];
+            if (!slen || slen > 32) continue;
+            bool dup = false;
+            for (uint32_t j = 0; j < _scanDirectSsidCount; ++j) {
+                if (_scanDirectSsidLens[j] == slen &&
+                    memcmp(_scanDirectSsids[j], ssids[i], slen) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            memcpy(_scanDirectSsids[_scanDirectSsidCount], ssids[i], slen);
+            _scanDirectSsidLens[_scanDirectSsidCount] = slen;
+            _scanDirectSsidCount++;
+        }
+    }
+    const bool directed = _scanDirectSsidCount != 0;
+    _scanDirectConnectedAllowed = connectedDirected && directed;
 
     _scanReturnState = (returnState == RTW88_STATE_CONNECTED) ?
         returnState : RTW88_STATE_IDLE;
@@ -2849,6 +2920,8 @@ IOReturn RTW88IEEE80211::cmdScan(uint16_t roamChannel)
                 if (n_chans < 256) {
                     /* Only scan enabled channels */
                     if (!(band->channels[j].flags & IEEE80211_CHAN_DISABLED) &&
+                        (!_scanDirectConnectedAllowed ||
+                         !(band->channels[j].flags & (IEEE80211_CHAN_NO_IR | IEEE80211_CHAN_RADAR))) &&
                         (!_rm.scanOwned || [&](){for(unsigned k=0;k<_rm.planCount;++k)if(_rm.plan[k]==band->channels[j].hw_value)return true;return false;}()) &&
                         (!roamChannel || _rm.scanOwned ||
                          ((discovery || band->channels[j].hw_value == roamChannel) &&
@@ -2866,12 +2939,19 @@ IOReturn RTW88IEEE80211::cmdScan(uint16_t roamChannel)
         IOLog("rtw88: scan has no enabled channels\n");
         _state = returnState;
         _scanReturnState = RTW88_STATE_IDLE;
+        _scanDirectSsidCount = 0;
+        _scanDirectConnectedAllowed = false;
         return kIOReturnNotReady;
     }
 
-    const bool firmwareScan = !_forceSoftwareScan && !targeted && _hw->ops->hw_scan && rtw88_hw_scan_supported(_hw);
+    const bool firmwareScan = !_forceSoftwareScan && !targeted && !directed && _hw->ops->hw_scan && rtw88_hw_scan_supported(_hw);
     _scanEngine = _rm.scanOwned?(_rm.scanMode==0?"rm-passive":"rm-active"):
-        targeted ? (discovery?"roam-discovery":"roam-single-channel") : firmwareScan ? "firmware" : "software";
+        targeted ? (discovery?"roam-discovery":"roam-single-channel") :
+        _scanDirectConnectedAllowed ? "directed-connected" :
+        firmwareScan ? "firmware" : "software";
+    if (_scanDirectConnectedAllowed)
+        IOLog("rtw88: connected directed scan start ssid_len=%u channels=%d\n",
+              (unsigned)_scanDirectSsidLens[0], n_chans);
     _lastScanChannelCount = (uint32_t)n_chans;
     _scanVisited2GHz = _scanVisited5GHz = 0;
     if (!firmwareScan) {
@@ -3113,7 +3193,8 @@ IOReturn RTW88IEEE80211::cmdConnect(const char *ssid, const char *password, cons
         else if (_hw && _hw->ops && _hw->ops->cancel_hw_scan)
             _hw->ops->cancel_hw_scan(_hw, _vif);
 
-        IOLog("rtw88: ASSOCIATE deferred until active scan completes ssid=%s\n", ssid);
+        IOLog("rtw88: ASSOCIATE deferred until active scan completes ssid_len=%u\n",
+              (unsigned)strnlen(ssid, 32));
         return kIOReturnSuccess;
     }
 
@@ -3137,11 +3218,13 @@ IOReturn RTW88IEEE80211::cmdConnect(const char *ssid, const char *password, cons
     /* Find the SSID in our BSS list */
     IOLockLock(_bssLock);
     RTW88BSS *target = nullptr;
+    bool ssidSeenInCache = false;
     const size_t wantedLen = strnlen(ssid, sizeof(_targetBSS.ssid));
     for (RTW88BSS *b = _bssList; b; b = b->next) {
         if (b->ssid_len == wantedLen &&
             memcmp(b->ssid, ssid, wantedLen) == 0 &&
             (!bssid || memcmp(b->bssid, bssid, 6) == 0)) {
+            ssidSeenInCache = true;
             if(sae) {RTW88WPA3::Profile candidate;if(!RTW88WPA3::profile(b->ies,b->ies_len,candidate))continue;}
             target = b;
             break;
@@ -3149,8 +3232,38 @@ IOReturn RTW88IEEE80211::cmdConnect(const char *ssid, const char *password, cons
     }
     if (!target) {
         IOLockUnlock(_bssLock);
+        const bool alreadyProbed = _hiddenProbeAttempted;
+        if (!ssidSeenInCache && !alreadyProbed && !_roamSwitchInternal && _powered && _connectTC) {
+            char oneSsid[1][33] = {};
+            uint8_t oneLen[1] = { (uint8_t)wantedLen };
+            memcpy(oneSsid[0], ssid, wantedLen);
+            strlcpy(_deferredSSID, ssid, sizeof(_deferredSSID));
+            strlcpy(_deferredPassword, password ? password : "", sizeof(_deferredPassword));
+            _deferredPMKValid = pmk != nullptr;
+            if (pmk) memcpy(_deferredPMK, pmk, sizeof(_deferredPMK));
+            else bzero(_deferredPMK, sizeof(_deferredPMK));
+            _deferredBSSIDValid = bssid != nullptr;
+            if (bssid) memcpy(_deferredBSSID, bssid, sizeof(_deferredBSSID));
+            else bzero(_deferredBSSID, sizeof(_deferredBSSID));
+            _deferredExternalSupplicant = externalSupplicant;
+            _deferredSAE = sae;
+            _deferredStationAddress = station;
+            _deferredConnectPending = true;
+            _hiddenProbeAttempted = true;
+            const IOReturn scanRet = cmdScanDirected(oneSsid, oneLen, 1);
+            if (scanRet == kIOReturnSuccess) {
+                IOLog("rtw88: target absent from BSS cache; running one-shot directed scan ssid_len=%u\n",
+                      (unsigned)wantedLen);
+                return kIOReturnSuccess;
+            }
+            _hiddenProbeAttempted = false;
+            clearDeferredJoin();
+        } else {
+            _hiddenProbeAttempted = false;
+        }
         return kIOReturnNotFound;
     }
+    _hiddenProbeAttempted = false;
     memcpy(&_targetBSS, target, sizeof(_targetBSS));
     _curBssTim = false;
     _rssi = target->rssi < 0 && target->rssi >= -127 ? target->rssi : -100;
@@ -3176,7 +3289,8 @@ IOReturn RTW88IEEE80211::cmdConnect(const char *ssid, const char *password, cons
 
     if (enterprise) {
         _targetBSS.cipher = WLAN_CIPHER_SUITE_CCMP;
-        _targetBSS.group_cipher = WLAN_CIPHER_SUITE_CCMP;
+        // selectedDot1x already validated the complete RSN element.
+        _targetBSS.group_cipher = RTW88Enterprise::suite(_assocRsnIE + 4);
         _targetBSS.akm = RTW88Enterprise::Dot1x;
     } else if (externalSupplicant) {
         if (_targetBSS.cipher != WLAN_CIPHER_SUITE_CCMP ||
@@ -3327,7 +3441,10 @@ void RTW88IEEE80211::doAuthenticate()
             }
         }
     }
-    if (chan) {
+    if (chan && !(chan->flags & IEEE80211_CHAN_DISABLED)) {
+        _assocOps = {};
+        _peerHtSupported = _peerVhtSupported = false;
+        _peerVhtRxMcsMap = 0;
         roamTrace("channel-setup-start",_targetBSS.channel);
         setConnectedChandef(chan);
         IOLog("rtw88: doAuthenticate: calling connect_hw_setup ch=%u\n",
@@ -3539,9 +3656,11 @@ void RTW88IEEE80211::processAssocResponse(struct sk_buff *skb)
     bool valid = rtw88AssocResponse(skb->data, skb->len, _macAddr,
                                     _targetBSS.bssid, &status, &aid);
     struct rtw88_peer_caps peer = {};
+    RTW88ChanWidth::Ops assocOps {};
     if (valid && status == 0) {
         rtw88_parse_peer_caps(skb->data + 30, skb->len - 30, &peer);
         rtw88_parse_peer_caps(_targetBSS.ies, _targetBSS.ies_len, &peer);
+        RTW88ChanWidth::parseOps(skb->data + 30, skb->len - 30, assocOps);
     }
     kfree_skb(skb);
     if (!valid || authenticationCancelled()) return;
@@ -3551,6 +3670,19 @@ void RTW88IEEE80211::processAssocResponse(struct sk_buff *skb)
         IOLog("rtw88: assoc failed status=%u\n", status);
         failJoin("assoc-rejected");
         return;
+    }
+    /* Refresh operating channel width if Assoc Response carried HT/VHT Operation IEs
+     * that differ from the cached beacon (safe rtw88_restore_connected_hw avoids LPS hangs). */
+    if ((assocOps.hasHtOp || assocOps.hasVhtOp) && _hw && _hw->conf.chandef.chan) {
+        const uint8_t prevW = _connChanWidth;
+        const uint32_t prevF1 = _connCenterFreq1;
+        _assocOps = assocOps;
+        setConnectedChandef(_hw->conf.chandef.chan);
+        if (_connChanWidth != prevW || _connCenterFreq1 != prevF1) {
+            IOLog("rtw88: AssocRsp updated chan width %u->%u MHz center %u->%u\n",
+                  prevW, _connChanWidth, prevF1, _connCenterFreq1);
+            rtw88_restore_connected_hw(_hw, _vif, _targetBSS.bssid);
+        }
     }
     IOLog("rtw88: associated! AID=%u\n", aid);
     roamTrace("assoc-response-ok",aid);
@@ -3596,6 +3728,9 @@ void RTW88IEEE80211::processAssocResponse(struct sk_buff *skb)
                 if (_targetBSS.channel > 14 && peer.have_vht)
                     _sta->deflink.vht_cap = peer.vht;
             }
+            _peerHtSupported = _sta->deflink.ht_cap.ht_supported;
+            _peerVhtSupported = _sta->deflink.vht_cap.vht_supported;
+            _peerVhtRxMcsMap = le16_to_cpu(_sta->deflink.vht_cap.vht_mcs.rx_mcs_map);
             IOLog("rtw88: peer HT=%d VHT=%d width=%u rx_mcs0=0x%02x ht_cap=0x%04x vht_cap=0x%08x vht_rx=0x%04x\n",
                   _sta->deflink.ht_cap.ht_supported, _sta->deflink.vht_cap.vht_supported,
                   _connChanWidth, _sta->deflink.ht_cap.mcs.rx_mask[0],
@@ -3881,7 +4016,10 @@ IOReturn RTW88IEEE80211::cmdSetAssocRsnIE(const uint8_t *ie, uint16_t len)
     if (!ie || len < 2 || len > sizeof(_assocRsnIE) || ie[0] != 48 ||
         (uint16_t)(ie[1] + 2) != len)
         return kIOReturnBadArgument;
-    memcpy(_assocRsnIE, ie, len);
+    if (RTW88Enterprise::selectEnterpriseIE(ie, len, _assocRsnIE))
+        len = 22;
+    else
+        memcpy(_assocRsnIE, ie, len);
     if (len < sizeof(_assocRsnIE))
         bzero(_assocRsnIE + len, sizeof(_assocRsnIE) - len);
     _assocRsnIELen = len;
@@ -4025,6 +4163,7 @@ IOReturn RTW88IEEE80211::cmdDisconnect()
     cancelRoamSwitch();
     roamTrace("host-disconnect");
     clearDeferredJoin();
+    _hiddenProbeAttempted = false;
     /* A disconnected SCANNING state is not an association that can be torn
      * down.  The reference IO80211 driver's net80211 stays in SCAN here; it does not emit a
      * spurious link-disconnected event.  Cancel any queued join but preserve
@@ -4099,6 +4238,7 @@ IOReturn RTW88IEEE80211::suspendForSystemSleep()
      * cleanup.  The resumed kernel image must not carry a logical CONNECTED
      * state into freshly-reset firmware. */
     clearDeferredJoin();
+    _hiddenProbeAttempted = false;
     cancelAuthentication();
 
     if (_state == RTW88_STATE_SCANNING) {
@@ -4153,6 +4293,7 @@ IOReturn RTW88IEEE80211::cmdPowerOffGated()
     /* abortActiveScan may synchronously deliver scanDone while still powered.
      * Remove its queued association before draining either worker. */
     clearDeferredJoin();
+    _hiddenProbeAttempted = false;
     cancelAuthentication();
     if ((_state==RTW88_STATE_SCANNING || _manualScanChannelCount ||
          __atomic_load_n(&_roamScanWorkerPending,__ATOMIC_ACQUIRE)) && !abortActiveScan(true)) {
@@ -4519,12 +4660,13 @@ bool RTW88IEEE80211::sendEAPOLKey(int step, const uint8_t *replay_counter,
         if (_enterprise) {
             if (!RTW88Enterprise::selectedDot1x(_assocRsnIE, _assocRsnIELen)) return false;
             key_data_len = _assocRsnIELen;
+            if (key_data_len > sizeof(frame) - 14 - 99) return false;
             memcpy(eapol + 99, _assocRsnIE, key_data_len);
         } else {
             key_data_len = rtw88BuildSelectedRsnIe(eapol + 99, _targetBSS.group_cipher);
         }
         if (99 + key_data_len > sizeof(frame) - 14)
-            key_data_len = 0;
+            return false;
     }
 
     key[93] = (uint8_t)(key_data_len >> 8);
@@ -4719,6 +4861,8 @@ void RTW88IEEE80211::handleRoamingAction(const uint8_t *frame, uint32_t length,
                                        uint64_t nowMs,bool pmfVerified)
 {
     if(_saeMode && !pmfVerified)return; // Only the verified PMF RX path may normalize WPA3 actions.
+    // Category 3 (Block Ack) is handled separately; only RRM (5) and WNM/BTM (10) belong here.
+    if (length < 26 || (frame[24] != 5 && frame[24] != 10)) return;
     if (!RTW88Roaming::actionFromAP(frame,length,_macAddr,_targetBSS.bssid))return;
     if(!roamingActionsReady()) {
         ++_rm.actionDropped;
@@ -5072,6 +5216,7 @@ bool RTW88IEEE80211::selectBtmTarget(uint64_t nowMs,uint8_t target[6])
     int best=-10000000;memset(target,0,6);
     const unsigned currentFreq=channelFrequency(_targetBSS.channel);
     const bool current5=band5(currentFreq),imminent=(_btmRequest.mode&4)!=0;
+    const bool strong5g=current5 && _rssi>=-65 && _rssi<0;
     const int currentRank=rank(currentFreq,_rssi,current5);
     IOLockLock(_bssLock);
     for(unsigned i=0;i<_btmRequest.candidates.count;++i) {
@@ -5080,6 +5225,10 @@ bool RTW88IEEE80211::selectBtmTarget(uint64_t nowMs,uint8_t target[6])
         for(const RTW88BSS *b=_bssList;b;b=b->next) {
             if(memcmp(b->bssid,hint.bssid,6) || !memcmp(b->bssid,_targetBSS.bssid,6) ||
                b->channel!=hint.channel || roamBSSReason(*b,nowMs)!=Ready)continue;
+            const unsigned candFreq=b->freq?b->freq:channelFrequency(b->channel);
+            // Ignore AP band-steering downgrades to 2.4 GHz while strongly linked on 5 GHz,
+            // even when Disassociation Imminent is set; real AP kicks still trigger reconnect.
+            if(strong5g && !band5(candFreq))continue;
             const int score=rank(b->freq,b->rssi);
             if(!imminent && (score<currentRank ||
                (band5(b->freq)==current5 && _rssi>=MinimumRSSI && b->rssi<_rssi+SameBandGain)))continue;
@@ -5175,12 +5324,15 @@ void RTW88IEEE80211::btmTick(uint64_t nowMs)
         _btmOutcome.stage=_btmStage;
         return;
     }
+    const bool strong5g=band5(channelFrequency(_targetBSS.channel)) && _rssi>=-65 && _rssi<0;
+    bool skipped2g=false;
     if(!_btmScanned && _btmDeadline-nowMs>=4500) {
         const RTW88Roaming::Candidate *hint=nullptr;
         for(unsigned i=0;i<_btmRequest.candidates.count;++i) {
             const auto &c=_btmRequest.candidates.entries[i];
-            if(!memcmp(c.bssid,_targetBSS.bssid,6) || (c.hasPreference && !c.preference) ||
-               roamChannelReason(c.channel,0)!=Ready)continue;
+            if(!memcmp(c.bssid,_targetBSS.bssid,6) || (c.hasPreference && !c.preference))continue;
+            if(strong5g && !band5(channelFrequency(c.channel))){skipped2g=true;continue;}
+            if(roamChannelReason(c.channel,0)!=Ready)continue;
             if(!hint || c.preference>hint->preference)hint=&c;
         }
         if(hint) {
@@ -5189,6 +5341,19 @@ void RTW88IEEE80211::btmTick(uint64_t nowMs)
                 _btmScanned=true;_btmScanGeneration=_scanGeneration;_btmStage="scanning-target-channel";
                 __atomic_add_fetch(&_roamingStats[RTW88Roaming::BtmScanTx],1U,__ATOMIC_RELAXED);return;
             }
+        }
+    }
+    if(strong5g) {
+        if(!skipped2g) {
+            for(unsigned i=0;i<_btmRequest.candidates.count;++i) {
+                const auto &c=_btmRequest.candidates.entries[i];
+                if(memcmp(c.bssid,_targetBSS.bssid,6) && (!c.hasPreference || c.preference) &&
+                   !band5(channelFrequency(c.channel))){skipped2g=true;break;}
+            }
+        }
+        if(skipped2g) {
+            roamTrace("btm-reject-strong-5g-2g",_btmRequest.token);
+            rejectBtm(7,"strong-5g-reject-2g");return;
         }
     }
     rejectBtm(7,"no-suitable-candidate");
@@ -5449,6 +5614,13 @@ void RTW88IEEE80211::autoRoamTick(uint64_t nowMs)
     }
     if(_roamSwitchLast && (nowMs<_roamSwitchLast || nowMs-_roamSwitchLast<RTW88RoamSwitch::CooldownMs)) {
         _autoStage="cooldown";return;
+    }
+    // Avoid disruptive 8-second off-channel full scans while already strongly linked on 5 GHz.
+    if(_targetBSS.channel > 14 && _rssi >= -65 && _rssi < 0) {
+        _autoNextMs=nowMs+60000;
+        _autoStage="signal-strong-skip-scan";
+        roamTrace("auto-skip-scan-strong-5g");
+        return;
     }
     _autoNextMs=nowMs+60000;
     if(discoverRoamAPs(nowMs)!=kIOReturnSuccess){_autoStage="scan-rejected";return;}
@@ -5968,6 +6140,53 @@ bool RTW88IEEE80211::txProbeRequest()
         const auto&r=_rm.requests.entries[_rm.index];
         body[-1]=r.ssidLength;memcpy(body,r.ssid,r.ssidLength);body+=r.ssidLength;
     }
+
+    static const uint8_t rates_2g[] = {
+        0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24
+    };
+    static const uint8_t rates_5g[] = {
+        0x8c, 0x12, 0x98, 0x24, 0x30, 0x48, 0x60, 0x6c
+    };
+    bool is5g = _hw->conf.chandef.chan &&
+                _hw->conf.chandef.chan->band == NL80211_BAND_5GHZ;
+    const uint8_t *rates = is5g ? rates_5g : rates_2g;
+    uint8_t ratesLen = is5g ? sizeof(rates_5g) : sizeof(rates_2g);
+
+    body[0] = WLAN_EID_SUPP_RATES;
+    body[1] = ratesLen;
+    memcpy(body + 2, rates, ratesLen);
+    body += 2 + ratesLen;
+
+    const bool sent = txMgmtFrame(frame, (uint32_t)(body - frame));
+    if (!_rm.scanOwned && (_scanReturnState != RTW88_STATE_CONNECTED || _scanDirectConnectedAllowed) && _scanDirectSsidCount > 0) {
+        for (uint32_t s = 0; s < _scanDirectSsidCount && !_manualScanAbort; ++s) {
+            if (_scanDirectSsidLens[s] > 0)
+                (void)txDirectedProbeRequest(_scanDirectSsids[s], _scanDirectSsidLens[s]);
+        }
+    }
+    return sent;
+}
+
+bool RTW88IEEE80211::txDirectedProbeRequest(const char *ssid, uint8_t ssidLen)
+{
+    if (!_hw || !_hw->ops || !_hw->ops->tx || !ssid || !ssidLen || ssidLen > 32)
+        return false;
+
+    uint8_t frame[128] = {};
+    struct ieee80211_hdr_3addr *hdr =
+        (struct ieee80211_hdr_3addr *)frame;
+    hdr->frame_control =
+        cpu_to_le16(IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_PROBE_REQ);
+    memset(hdr->addr1, 0xff, 6);
+    memcpy(hdr->addr2, _macAddr, 6);
+    memset(hdr->addr3, 0xff, 6);
+    hdr->seq_ctrl = cpu_to_le16((uint16_t)(_txSeq++ & 0xFFF) << 4);
+
+    uint8_t *body = frame + sizeof(*hdr);
+    body[0] = WLAN_EID_SSID;
+    body[1] = ssidLen;
+    memcpy(body + 2, ssid, ssidLen);
+    body += 2 + ssidLen;
 
     static const uint8_t rates_2g[] = {
         0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24
@@ -6649,6 +6868,33 @@ IOReturn RTW88IEEE80211::copyCurrentBSS(RTW88BSS *out)
     return kIOReturnSuccess;
 }
 
+IOReturn RTW88IEEE80211::applyCountryCode(const char alpha2[2], RTW88Regd::Stats *outStats)
+{
+    if (!_hw || !_hw->wiphy) return kIOReturnNotReady;
+    // The scan worker and firmware retain pointers to this channel table.
+    if (_state == RTW88_STATE_SCANNING || _manualScanChannelCount ||
+        __atomic_load_n(&_roamScanWorkerPending, __ATOMIC_ACQUIRE)) return kIOReturnBusy;
+    const RTW88Regd::Domain domain = RTW88Regd::domainForAlpha2(alpha2);
+    RTW88Regd::Stats stats = {};
+    for (unsigned band = 0; band < NL80211_NUM_BANDS; band++) {
+        auto *supported = _hw->wiphy->bands[band];
+        if (!supported) continue;
+        for (int i = 0; i < supported->n_channels; i++) {
+            auto *channel = &supported->channels[i];
+            if (!channel->rtw_base_valid) {
+                channel->rtw_base_flags = channel->flags;
+                channel->rtw_base_valid = true;
+            }
+            const uint32_t updated = RTW88Regd::applyToFlags(domain, channel->center_freq,
+                                                             channel->rtw_base_flags);
+            channel->flags = updated;
+            RTW88Regd::accountChannel(stats, channel->center_freq, updated);
+        }
+    }
+    if (outStats) *outStats = stats;
+    return kIOReturnSuccess;
+}
+
 IOReturn RTW88IEEE80211::copyChannels(RTW88Channel *out, uint32_t capacity, uint32_t *count)
 {
     if (!out || !count) return kIOReturnBadArgument;
@@ -6665,8 +6911,11 @@ IOReturn RTW88IEEE80211::copyChannels(RTW88Channel *out, uint32_t capacity, uint
             int number = f == 2484 ? 14 : f < 2500 ? (f - 2407) / 5 : (f - 5000) / 5;
             if (number <= 0 || number > 196) continue;
             out[*count].number = static_cast<uint16_t>(number);
-            out[*count].passive = (channel->flags & IEEE80211_CHAN_NO_IR) != 0;
+            out[*count].passive = (channel->flags & (IEEE80211_CHAN_NO_IR | IEEE80211_CHAN_RADAR)) != 0;
             out[*count].radar = (channel->flags & IEEE80211_CHAN_RADAR) != 0;
+            const auto widths = rtw88ChannelWidths(supported, channel);
+            out[*count].ht40 = widths.plus || widths.minus;
+            out[*count].vht80 = widths.wide;
             (*count)++;
         }
     }

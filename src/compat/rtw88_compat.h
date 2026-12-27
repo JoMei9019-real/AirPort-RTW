@@ -159,6 +159,22 @@ void rtw88_compat_exit(void);
 void rtw88_coex_maintenance_start(void);
 void rtw88_coex_maintenance_stop(void);
 
+struct rtw88_coex_snapshot {
+    bool     efuse_enabled;
+    bool     bt_disabled;
+    bool     bt_link_exist;
+    bool     bt_a2dp_exist;
+    bool     bt_hfp_exist;
+    bool     bt_hid_exist;
+    bool     bt_ble_exist;
+    bool     bt_inq_page;
+    bool     wl_under_lps;
+    bool     wl_under_ips;
+    uint32_t maint_runs;
+};
+
+void rtw88_get_coex_snapshot(struct rtw88_coex_snapshot *out);
+
 /* Set the firmware resources directory (call before rtw_pci_probe) */
 void rtw88_set_fw_dir(const char *dir);
 /* Auto-detect firmware directory from boot-args or well-known paths */

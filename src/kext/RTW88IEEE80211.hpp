@@ -18,6 +18,8 @@
 #include <sys/mbuf.h>
 #include <net/ethernet.h>
 #include <kern/thread_call.h>
+#include "RTW88Regd.hpp"
+#include "RTW88ChanWidth.hpp"
 #include "RTW88Roaming.hpp"
 #include "RTW88WPA3.hpp"
 #include "RTW88Enterprise.hpp"
@@ -153,7 +155,7 @@ public:
 /* ------------------------------------------------------------------ */
 /*  BSS descriptor (scan result)                                        */
 /* ------------------------------------------------------------------ */
-struct RTW88Channel { uint16_t number; bool passive; bool radar; };
+struct RTW88Channel { uint16_t number; bool passive, radar, ht40, vht80; };
 
 struct RTW88BSS {
     char   ssid[33];
@@ -269,6 +271,8 @@ public:
     RTW88State rawState() const { return _state; }
     bool associatedVisible() const { return _associatedVisible; }
     IOReturn  cmdScan(uint16_t roamChannel = 0);
+    IOReturn  cmdScanDirected(const char (*ssids)[33], const uint8_t *ssidLens,
+                              uint32_t ssidCount);
     IOReturn  cmdConnect(const char *ssid, const char *password, const uint8_t *pmk = nullptr,
                          const uint8_t *bssid = nullptr, bool externalSupplicant = false, bool sae = false,
                          const RTW88AssocWire::StationAddress &station = {});
@@ -286,6 +290,7 @@ public:
     IOReturn  copyTargetRsnIE(uint8_t *out, uint16_t capacity, uint16_t *len) const;
     IOReturn copyScanBSS(uint32_t index, RTW88BSS *out);
     IOReturn copyCurrentBSS(RTW88BSS *out);
+    IOReturn applyCountryCode(const char alpha2[2], RTW88Regd::Stats *outStats = nullptr);
     IOReturn copyChannels(RTW88Channel *out, uint32_t capacity, uint32_t *count);
     IOReturn cmdConnectSAE(const char *, const char *, const uint8_t *,
                           const RTW88AssocWire::StationAddress &station = {});
@@ -312,6 +317,11 @@ public:
     IOReturn  cmdGetState(struct RTW88StateResult *result);
     uint8_t   txNSS() const;
     uint8_t channelWidthMHz() const { return _connChanWidth; }
+    uint32_t chanCenterFreq1MHz() const { return _connCenterFreq1; }
+    bool peerHtSupported() const { return _peerHtSupported; }
+    bool peerVhtSupported() const { return _peerVhtSupported; }
+    uint16_t peerVhtRxMcsMap() const { return _peerVhtRxMcsMap; }
+    void getCoexSnapshot(struct rtw88_coex_snapshot *out) const;
     bool txAggregationActive() const { return _txBaActive; }
     enum ReorderStat : unsigned {
         ReorderBuffered, ReorderLate, ReorderDuplicate, ReorderTimeouts,
@@ -464,6 +474,9 @@ private:
     bool      txMgmtFrame(const uint8_t *frame, uint32_t len);
     bool      txNullFunc(bool powerSave);
     bool      txProbeRequest();
+    bool      txDirectedProbeRequest(const char *ssid, uint8_t ssidLen);
+    IOReturn  startScanInternal(uint16_t roamChannel, const char (*ssids)[33],
+                                const uint8_t *ssidLens, uint32_t ssidCount);
     int       submitDataFrame(mbuf_t m, uint64_t m4Ticket = 0);
     bool      txDataFrame(mbuf_t m, uint64_t m4Ticket = 0);
     bool      tryDeliverAWDLDataFrame(struct sk_buff *skb);
@@ -560,6 +573,11 @@ private:
     volatile bool       _manualScanAbort = false;
     volatile bool       _manualScanOnHomeChannel = false;
     bool                _manualScanFallbackLogged = false;
+    char                _scanDirectSsids[16][33] = {};
+    uint8_t             _scanDirectSsidLens[16] = {};
+    uint32_t            _scanDirectSsidCount = 0;
+    bool                _scanDirectConnectedAllowed = false;
+    bool                _hiddenProbeAttempted = false;
 
     /* Association requested while the radio is still finishing a scan.
      * The reference IO80211 driver/net80211 accepts ASSOCIATE in SCAN and lets the state
@@ -621,6 +639,11 @@ private:
     bool     _txBaActive = false;  /* uplink TX BlockAck agreement established */
     uint8_t  _baTid      = 0;      /* TID carrying aggregated data (BE)        */
     uint8_t  _connChanWidth = 20;  /* negotiated operating width: 20/40/80 MHz */
+    RTW88ChanWidth::Ops _assocOps{}; // Preserve the negotiated width across radio restores.
+    uint32_t _connCenterFreq1 = 0; /* negotiated center frequency 1 in MHz */
+    bool     _peerHtSupported = false;
+    bool     _peerVhtSupported = false;
+    uint16_t _peerVhtRxMcsMap = 0;
     uint8_t  _baDialog   = 0;      /* rolling ADDBA-request dialog token       */
     bool     _txBaPending = false;
     unsigned _txBaAttempts = 0, _txBaLastStatus = 0xffff;

@@ -28,6 +28,7 @@ static uint16_t rtw88PreferredAWDLSocialChannel(RTW88IEEE80211 *backend)
 
     bool ch6 = false, ch44 = false, ch149 = false;
     for (uint32_t i = 0; i < count && i < APPLE80211_MAX_CHANNELS; ++i) {
+        if (channels[i].passive || channels[i].radar) continue;
         if (channels[i].number == 6) ch6 = true;
         else if (channels[i].number == 44) ch44 = true;
         else if (channels[i].number == 149) ch149 = true;
@@ -40,7 +41,7 @@ static uint16_t rtw88PreferredAWDLSocialChannel(RTW88IEEE80211 *backend)
     if (ch149) return 149;
     if (ch44) return 44;
     if (ch6) return 6;
-    return count ? channels[0].number : 0;
+    return 0;
 }
 
 IO80211VirtualInterface *AirPortRTW::createVirtualInterface(ether_addr *addr, UInt role)
@@ -376,8 +377,8 @@ SInt32 AirPortRTW::handleAWDLVirtualRequest(UInt request_type, int request_numbe
             d->radar_dfs[i] = channels[i].radar ? 1 : 0;
             /* RTL8822B supports HT40 and VHT80. Keep width claims limited to
              * bands where the physical radio can actually use them. */
-            d->support_40Mhz[i] = (ch != 14) ? 1 : 0;
-            d->support_80Mhz[i] = (ch > 14) ? 1 : 0;
+            d->support_40Mhz[i] = channels[i].ht40 ? 1 : 0;
+            d->support_80Mhz[i] = channels[i].vht80 ? 1 : 0;
             d->chan_spec[i] = ch;
         }
         d->num_chan_specs = (uint16_t)count;
@@ -581,8 +582,20 @@ SInt32 AirPortRTW::handleAWDLVirtualRequest(UInt request_type, int request_numbe
         break;
     }
 
-    IOLog("AirPortRTW: VIF selector=%d unsupported (ABI/transport not implemented)\n",
-          request_number);
+    static uint64_t sLoggedSelectors[4] = {};
+    static uint32_t sLoggedHighSelector = 0;
+    const unsigned sel = static_cast<unsigned>(request_number);
+    bool shouldLog = false;
+    if (sel < 256U) {
+        const uint64_t bit = 1ULL << (sel & 63U);
+        shouldLog = ((__atomic_fetch_or(&sLoggedSelectors[sel >> 6], bit, __ATOMIC_RELAXED) & bit) == 0);
+    } else {
+        shouldLog = (__atomic_exchange_n(&sLoggedHighSelector, 1U, __ATOMIC_RELAXED) == 0);
+    }
+    if (shouldLog) {
+        IOLog("AirPortRTW: VIF selector=%d unsupported (ABI/transport not implemented; further repeats suppressed)\n",
+              request_number);
+    }
     return kIOReturnUnsupported;
 }
 

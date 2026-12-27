@@ -154,6 +154,8 @@ static struct delayed_work g_coex_maintenance_work;
 static bool g_coex_maintenance_initialized = false;
 static bool g_coex_maintenance_enabled = false;
 static volatile uint32_t g_coex_maintenance_runs = 0;
+static IOSimpleLock *g_coex_snap_lock = NULL;
+static struct rtw88_coex_snapshot g_coex_snapshot = {0};
 static void rtw88_coex_maintenance_worker(struct work_struct *work);
 
 
@@ -1140,6 +1142,10 @@ int rtw88_compat_init(void)
     }
 
     // The frontend starts this worker after probe and STA setup complete.
+    if (!g_coex_snap_lock)
+        g_coex_snap_lock = IOSimpleLockAlloc();
+    memset(&g_coex_snapshot, 0, sizeof(g_coex_snapshot));
+    g_coex_maintenance_runs = 0;
     INIT_DELAYED_WORK(&g_coex_maintenance_work, rtw88_coex_maintenance_worker);
     g_coex_maintenance_initialized = true;
     return 0;
@@ -1185,6 +1191,10 @@ void rtw88_compat_exit(void)
         IOSimpleLockFree(rtw88_log_lock);
         rtw88_log_lock = NULL;
     }
+    if (g_coex_snap_lock) {
+        IOSimpleLockFree(g_coex_snap_lock);
+        g_coex_snap_lock = NULL;
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1221,6 +1231,21 @@ static void rtw88_coex_maintenance_worker(struct work_struct *work)
                 rtw_coex_active_query_bt_info(rtwdev);
             }
             uint32_t n = ++g_coex_maintenance_runs;
+            if (g_coex_snap_lock) {
+                IOSimpleLockLock(g_coex_snap_lock);
+                g_coex_snapshot.efuse_enabled = rtwdev->efuse.btcoex;
+                g_coex_snapshot.bt_disabled   = rtwdev->coex.stat.bt_disabled;
+                g_coex_snapshot.bt_link_exist = rtwdev->coex.stat.bt_link_exist;
+                g_coex_snapshot.bt_a2dp_exist = rtwdev->coex.stat.bt_a2dp_exist;
+                g_coex_snapshot.bt_hfp_exist  = rtwdev->coex.stat.bt_hfp_exist;
+                g_coex_snapshot.bt_hid_exist  = rtwdev->coex.stat.bt_hid_exist;
+                g_coex_snapshot.bt_ble_exist  = rtwdev->coex.stat.bt_ble_exist;
+                g_coex_snapshot.bt_inq_page   = rtwdev->coex.stat.bt_inq_page;
+                g_coex_snapshot.wl_under_lps  = rtwdev->coex.stat.wl_under_lps;
+                g_coex_snapshot.wl_under_ips  = rtwdev->coex.stat.wl_under_ips;
+                g_coex_snapshot.maint_runs    = n;
+                IOSimpleLockUnlock(g_coex_snap_lock);
+            }
             if ((n % 15U) == 1U)
                 rtw88_candidate_log("rtw88: BT coex maintenance runs=%u\n", n);
         }
@@ -1228,6 +1253,18 @@ static void rtw88_coex_maintenance_worker(struct work_struct *work)
     }
     if (__atomic_load_n(&g_coex_maintenance_enabled, __ATOMIC_ACQUIRE))
         queue_delayed_work(system_wq, &g_coex_maintenance_work, 2 * HZ);
+}
+
+void rtw88_get_coex_snapshot(struct rtw88_coex_snapshot *out)
+{
+    if (!out) return;
+    if (g_coex_snap_lock) {
+        IOSimpleLockLock(g_coex_snap_lock);
+        *out = g_coex_snapshot;
+        IOSimpleLockUnlock(g_coex_snap_lock);
+    } else {
+        memset(out, 0, sizeof(*out));
+    }
 }
 
 uintptr_t rtw88_tx_thread_id(void) { return (uintptr_t)current_thread(); }

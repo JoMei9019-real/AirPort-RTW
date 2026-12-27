@@ -15,13 +15,13 @@
 	<key>CFBundleDisplayName</key>
 	<string>AirPortRTW for RTL88xx</string>
 	<key>CFBundleGetInfoString</key>
-	<string>AirPortRTW 1.3.1</string>
+	<string>AirPortRTW 1.3.2 Beta 1</string>
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.3.1</string>
+	<string>1.3.2</string>
 	<key>CFBundleVersion</key>
-	<string>1.3.1</string>
+	<string>1.3.2</string>
 	<key>CFBundleSupportedPlatforms</key>
 	<array>
 		<string>MacOSX</string>
@@ -103,6 +103,12 @@
 			<string>IOPCIDevice</string>
 			<key>IOPCIMatch</key>
 			<string>0xC82210EC 0xC82F10EC</string>
+			<key>RoamingAssistEnabled</key>
+			<true/>
+			<key>RoamingSwitchEnabled</key>
+			<true/>
+			<key>RoamingAutoEnabled</key>
+			<true/>
 		</dict>
 		<key>AirPortRTW_8821CE</key>
 		<dict>

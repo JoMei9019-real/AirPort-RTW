@@ -63,6 +63,7 @@ struct AirPortRTW{
  void setProperty(const char*name,uint64_t v,unsigned){if(!strcmp(name,"STA_ASSOC_FAILURE_STATUS"))failureStatus=unsigned(v);}
  void setProperty(const char*,bool){}
  void postSTALinkChanged(bool up,unsigned){assert(!up);events.push_back(4);}
+ void publishLinkAndCoexTelemetry(){}
  void postSTAJoinFailure();
  IOReturn query(int request_number,bool isSet,void*data){switch(request_number){
 '''

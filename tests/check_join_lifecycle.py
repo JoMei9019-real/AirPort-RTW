@@ -45,6 +45,7 @@ struct RTW88IEEE80211{
  bool matchesPendingJoin(const char*,const uint8_t*,const uint8_t*,bool=false)const;void failJoin(const char*);
  bool associatedVisible()const{return _associatedVisible;}int rawState()const{return _state;}
  void cancelRoamSwitch(){}void clearDeferredJoin(){deferred=false;}
+ bool _hiddenProbeAttempted=false;
  void cancelAuthentication(){++drains;workerActive=false;_connectCancelled=true;}
  void restoreSTAChannelAfterAWDL(){_awdlOffChannel=false;}
  bool abortActiveScan(bool){++scanAborts;if(abortOK)_state=5;return abortOK;}

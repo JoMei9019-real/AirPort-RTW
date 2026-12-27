@@ -1,13 +1,21 @@
-# AirPort-RTW 1.3.1
+# AirPort-RTW 1.3.2 Beta 1
 
 A Wi-Fi driver for supported Realtek PCIe cards on x86_64 Hackintosh systems.
 It works with the normal macOS Wi-Fi menu.
 
-**Version 1.3.1 improves packet handling during large downloads and reuses memory buffers.**
+**Test build for transmit queue behavior, 5 GHz roaming and channel selection.**
+The changes adapt [AbyanDimas’s HP 14s work](https://github.com/AbyanDimas/AirPort-RTW/commit/fb72eaf6f39566c9af55cd6915d1bc8bcfd9291a)
+for this branch. Performance on the RTL8821CE still needs hardware testing.
+A larger queue can raise latency during uploads. Compare both ping and
+`TX_QUEUE_DROPS` under the same load before drawing conclusions.
 
-[Download 1.3.1](https://github.com/JoMei9019-real/AirPort-RTW/releases/tag/v1.3.1)
+The beta also adds directed hidden-network scans, country-dependent scan
+flags and IORegistry measurements for channel width and Bluetooth coexistence.
+Enhanced Open (OWE) is recognized but remains unsupported.
+
+[Stable download 1.3.1](https://github.com/JoMei9019-real/AirPort-RTW/releases/tag/v1.3.1)
 · [Installation guide](docs/INSTALLATION.md)
-· [Release notes](RELEASE_1_3_1.md)
+· [Stable release notes](RELEASE_1_3_1.md)
 
 ## What it does
 
@@ -41,7 +49,8 @@ guarantee compatibility with every laptop or EFI configuration.
 ## Install or update
 
 1. Back up your working EFI folder and keep a way to restore it.
-2. Download **AirPortRTW-1.3.1.zip** from the release page and extract it.
+2. For this beta, extract **AirPortRTW-1.3.2-beta.1.zip** from the build artifacts.
+   Keep a bootable backup of the working EFI before changing the kext.
    The ZIP contains the kext and `BOOT-ARGS.txt`. Guides are available online.
    The “Source code” downloads do not contain a ready-to-use driver.
 3. Follow the [installation guide](docs/INSTALLATION.md) for your macOS version.
@@ -60,7 +69,7 @@ To check which build is loaded, run this in Terminal:
 ioreg -r -c AirPortRTW -l | grep DriverBuild
 ```
 
-For this release, the result should show `1.3.1`.
+For this beta, the result should show `1.3.2-beta.1`.
 
 ## Bluetooth on macOS Tahoe 26.7.5
 
@@ -94,7 +103,7 @@ Automatic roaming is enabled by default. To turn it off, add
 **`-rtwnoautoroam`** to **NVRAM → Add → 7C436110-AB2A-4BBB-A880-FE41995C9F82 → boot-args**
 in your OpenCore `config.plist`, keeping your existing arguments, then restart.
 Remove this argument and restart to enable automatic roaming again.
-All four supported driver arguments are listed in [BOOT-ARGS.txt](docs/BOOT-ARGS.txt).
+All five supported driver arguments are listed in [BOOT-ARGS.txt](docs/BOOT-ARGS.txt).
 
 ## Known limitations
 

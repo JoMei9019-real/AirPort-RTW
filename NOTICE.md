@@ -17,6 +17,11 @@ The DMA bounce-buffer pool, physical address index and host tests are adapted
 from khhv4allmylife's AirPort-RTW commit
 `5902ba3735a2b824d1b2ef162bea768ac59006cf`.
 
+The 1.3.2 beta adapts the HP 14s patches and tests by AbyanDimas
+from AirPort-RTW commit `fb72eaf6f39566c9af55cd6915d1bc8bcfd9291a`.
+These include roaming, channel policy and width, directed scans, WPA2
+compatibility, transmit queue tuning, noise and coexistence telemetry.
+
 Individual source files keep their SPDX license identifiers and copyright
 notices. Files changed for AirPort-RTW carry a "Modified by X1REN41L" line with
 the date; the full change history is in the Git log and `CHANGELOG.md`.

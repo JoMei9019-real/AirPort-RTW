@@ -223,6 +223,8 @@ public:
 
     /* RTW88EventDelegate — async notifications from RTW88IEEE80211 */
     virtual void rtw88Event(RTW88Event ev, void *data) override;
+    IOReturn updateCountry(const char cc[2]);
+    void publishLinkAndCoexTelemetry();
 
     /* RTW88RxDelegate — antes RTW88IEEE80211 asumia un RTW88PCIDevice*
      * para esto; ahora cualquiera de los dos kexts puede implementarlo. */
@@ -259,6 +261,7 @@ private:
     IOReturn handleCIPHER_KEY(struct apple80211_key *key);
     IOReturn handleDISASSOCIATE();
     IOReturn handleSCAN_REQ(void *data);
+    bool allowConnectedDirectedScan(uint32_t scanType, uint32_t ssidCount, const char *source);
     IOReturn handleSCAN_RESULT(struct apple80211_scan_result **data);
     IOReturn handleCURRENT_NETWORK(struct apple80211_scan_result *data);
     void fillScanResultFromBSS(const RTW88BSS &b, struct apple80211_scan_result *data, bool fullIEs);
@@ -341,6 +344,8 @@ private:
     uint32_t _privateMacGetCount = 0;
     uint32_t _privateMacSetCount = 0;
     bool                    _scanInProgress = false;
+    uint64_t                _lastConnectedDirectedScanNs = 0;
+    uint32_t                _connectedDirectedScans = 0;
     UInt32                  _powerSaveLevel = APPLE80211_POWERSAVE_MODE_DISABLED;
     volatile UInt32         _nativeAssocDispatchCount = 0;
     /* r7: last logged GET signature per diagnosed selector (change-only log). */

@@ -197,6 +197,9 @@ struct ieee80211_channel {
     u16 center_freq;
     u16 hw_value;
     u32 flags;
+    /* Capture initial restrictions once, before the first country update. */
+    u32 rtw_base_flags;
+    bool rtw_base_valid;
     int max_power;
     int max_reg_power;
 };
@@ -661,7 +664,7 @@ struct ieee80211_rx_status {
     u8   antenna;
     u8   ampdu_delimiter_crc;
     bool zero_length_psdu_type;
-    u8   rtw_snr_half_db; /* RTL8821C path A; zero means unavailable */
+    u8   rtw_snr_half_db; /* RTL8821C/8822B/8822C; zero means unavailable */
 };
 
 #define IEEE80211_SKB_RXCB(skb) ((struct ieee80211_rx_status *)(skb)->cb)
