@@ -19,7 +19,7 @@ assert "rtw88_coex_maintenance_worker" in compat
 assert "rtw88_coex_maintenance_start();" in iface
 stop = iface[iface.index("void RTW88IEEE80211::stop()"):]
 assert stop.index("rtw88_coex_maintenance_stop();") < stop.index("rtw_pci_remove(_pcidev)")
-assert "AirPortRTW-1.3.2-beta.1.zip" in workflow
+assert "AirPortRTW-1.4.0-beta.2.zip" in workflow
 assert "actions/upload-artifact@v4" in workflow
 assert "gh release" not in workflow and "contents: write" not in workflow
 assert "scripts/package-release.py" in workflow

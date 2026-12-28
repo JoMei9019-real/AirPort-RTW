@@ -346,12 +346,19 @@ public:
     bool autoRoamingEnabled() const { return _autoRoamEnabled; }
     bool neighborReportAdvertised() const { return _stationNeighborReport; }
     bool btmAdvertised() const { return _stationBTM; }
-    bool btmPending() const { return _btmPhase!=0 || _rm.phase!=0; }
-    unsigned btmPollMs() const { return _btmPhase==2?20:100; }
+    bool btmPending() const { return _btmPhase!=0 || _rm.phase!=0 || _roamSwitch.phase!=0; }
+    unsigned btmPollMs() const { return _btmPhase==2?5:(_btmPhase && _btmScanned?20:100); }
+    const RTW88RoamSwitch::Handoff &handoff() const { return _handoff; }
+    uint64_t btmDecisionMs() const {
+        return _btmOutcome.decisionMs>=_btmOutcome.requestMs?_btmOutcome.decisionMs-_btmOutcome.requestMs:0;
+    }
+    uint64_t btmAckMs() const {
+        return _btmOutcome.ackMs>=_btmOutcome.decisionMs?_btmOutcome.ackMs-_btmOutcome.decisionMs:0;
+    }
     void btmTick(uint64_t nowMs);
     void cancelBTM(const char *reason);
-    void setAutoRoamingEnabled(bool enabled) { _autoRoamEnabled=enabled; _autoScanPending=false; _autoNextMs=0; _autoStage=enabled?"warming-up":"disabled"; }
-    void pauseAutoRoaming(uint64_t nowMs) { rrmCancel("manual-command"); cancelBTM("manual-command"); _autoScanPending=false; _autoNextMs=nowMs+60000; _autoStage="manual-command-pause"; }
+    void setAutoRoamingEnabled(bool enabled) { _autoRoamEnabled=enabled; _autoFullNext=_autoShort=_autoScanPending=false; _autoNextMs=0; _autoStage=enabled?"warming-up":"disabled"; }
+    void pauseAutoRoaming(uint64_t nowMs) { rrmCancel("manual-command"); cancelBTM("manual-command"); _autoFullNext=_autoShort=_autoScanPending=false; _autoNextMs=nowMs+60000; _autoStage="manual-command-pause"; }
     bool beaconReportAdvertised() const { return _rm.advertised; }
     void rrmReceive(const uint8_t*,uint32_t,uint64_t);
     void rrmTick(uint64_t);
@@ -679,6 +686,11 @@ private:
     /* RSSI tracking */
     // Session/cache accessed on the controller RX workloop. No new worker/timer.
     RTW88Roaming::Session _roaming;
+    RTW88RoamSwitch::NeighborPlan _neighborPlan;
+    RTW88RoamSwitch::Handoff _handoff;
+    void roamPortReady();
+    void roamDataReady(const uint8_t *da);
+    bool _autoShort=false, _autoFullNext=false;
     RTW88RoamSwitch::Transaction _roamSwitch;
     bool _roamSwitchEnabled=false, _roamSwitchInternal=false;
     uint64_t _roamSwitchLast=0;

@@ -14,6 +14,10 @@ pre=next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign
 pre=pre.replace('#include "RTW88Roaming.hpp"','#include "RTW88RoamSwitch.hpp"')
 pre=pre.replace('bool authenticationCancelled()const{return canceled;}', 'bool authenticationCancelled()const{return _connectCancelled;}')
 extra=r'''
+uint64_t clockUs=1000000;
+uint64_t mach_absolute_time(){return clockUs*1000;}
+void absolutetime_to_nanoseconds(uint64_t t,uint64_t *n){*n=t;}
+
 using IOReturn=int;
 constexpr int kIOReturnSuccess=0,kIOReturnNotReady=1,kIOReturnBadArgument=2,kIOReturnBusy=3,kIOReturnNotFound=4,kIOReturnUnsupported=5,kIOReturnError=6;
 constexpr int NL80211_NUM_BANDS=1,IEEE80211_CHAN_DISABLED=1,IEEE80211_CHAN_NO_IR=2,IEEE80211_CHAN_RADAR=4,RTW88_STATE_IDLE=0;
@@ -29,6 +33,9 @@ struct RTW88BSS{
 pre=pre.replace('struct RTW88IEEE80211 {',extra+r'''
 struct RTW88IEEE80211 {
  RTW88RoamSwitch::Transaction _roamSwitch;
+ RTW88RoamSwitch::Handoff _handoff;
+ RTW88RoamSwitch::NeighborPlan _neighborPlan;
+ void roamPortReady();void roamDataReady(const uint8_t*);
  bool _roamSwitchEnabled=true,_roamSwitchInternal=false;
  bool _authenticationWorkerActive=false,_connectCancelled=false;
  uint64_t _roamSwitchLast=0;uint32_t _roamSwitchResult=0;
@@ -56,7 +63,7 @@ struct RTW88IEEE80211 {
  IOReturn requestRoam(const uint8_t*,uint64_t);void cancelRoamSwitch();
 ''')
 pre=pre.replace('void roamSwitchTick(uint64_t){}','void roamSwitchTick(uint64_t);')
-methods=''.join(method(n) for n in ('void RTW88IEEE80211::resetRoamingState()', 'bool RTW88IEEE80211::roamingActionsReady() const','void RTW88IEEE80211::beginRoamTest(','IOReturn RTW88IEEE80211::roamDecision(','unsigned RTW88IEEE80211::roamChannelReason(','unsigned RTW88IEEE80211::roamBSSReason(','IOReturn RTW88IEEE80211::roamControlReady(','IOReturn RTW88IEEE80211::validateRoam(','IOReturn RTW88IEEE80211::checkRoam(','void RTW88IEEE80211::cancelRoamSwitch()','IOReturn RTW88IEEE80211::requestRoam(','void RTW88IEEE80211::roamSwitchTick('))
+methods=''.join(method(n) for n in ('static uint64_t roamMicros(', 'void RTW88IEEE80211::roamPortReady()', 'void RTW88IEEE80211::roamDataReady(', 'void RTW88IEEE80211::resetRoamingState()', 'bool RTW88IEEE80211::roamingActionsReady() const','void RTW88IEEE80211::beginRoamTest(','IOReturn RTW88IEEE80211::roamDecision(','unsigned RTW88IEEE80211::roamChannelReason(','unsigned RTW88IEEE80211::roamBSSReason(','IOReturn RTW88IEEE80211::roamControlReady(','IOReturn RTW88IEEE80211::validateRoam(','IOReturn RTW88IEEE80211::checkRoam(','void RTW88IEEE80211::cancelRoamSwitch()','IOReturn RTW88IEEE80211::requestRoam(','void RTW88IEEE80211::roamSwitchTick('))
 cases=r'''
 void keyed(RTW88IEEE80211 &b){b._state=5;b._associatedVisible=true;b._ptkConf=b._gtkConf=&b;b._sae.authorized=true;b._sae.pending=false;}
 void erased(RTW88IEEE80211 &b){assert(!b._roamSwitch.phase&&!b._roamSwitch.sae);for(auto v:b._roamSwitch.pmk)assert(!v);for(auto v:b._roamSwitch.password)assert(!v);}
@@ -87,20 +94,35 @@ int main(){
  assert(RTW88RoamSwitch::channelFrequency(1)==2412&&RTW88RoamSwitch::channelFrequency(14)==2484);
  assert(RTW88RoamSwitch::channelFrequency(116)==5580&&!RTW88RoamSwitch::channelFrequency(0));
  assert(!RTW88RoamSwitch::beaconProof(0x80,0,0x11,1,2417,true,candidate.bssid,candidate.bssid));
+ b.roamDataReady(b._macAddr);clockUs+=20000;
  assert(b.requestRoam(candidate.bssid,1100)==0&&b._roamSwitch.phase==1&&b.joins==1&&b.disconnects==1);
  assert(b._roamSwitch.pmk[0]==7&&b._pmk[0]==7&&!b._roamSwitchInternal);
  b.roamSwitchTick(1200);assert(b.joins==1);
- keyed(b);b.roamSwitchTick(1300);assert(b._roamSwitchResult==3);erased(b);
+ assert(b._roamSwitch.reusable(b._macAddr,31099)&&!b._roamSwitch.reusable(b._macAddr,31100));
+ assert(!b._roamSwitch.reusable(b._macAddr,1099));
+ b.roamPortReady();assert(!b._handoff.targetOK); // keys missing
+ keyed(b);clockUs+=101234;b.roamPortReady();b.roamSwitchTick(1300);
+ assert(b._roamSwitchResult==3);erased(b);
+ assert(b._handoff.keyUs==101234 && b._handoff.targetOK==1 && b._handoff.pmkReuses==1);
+ assert(!b._roamSwitch.cachedAt && !b._roamSwitch.reusable(b._macAddr,1300));
+ uint8_t group[6]={1};b.roamDataReady(group);b.roamDataReady(oldAP);assert(!b._handoff.rxUs);
+ clockUs+=4321;b.roamDataReady(b._macAddr);clockUs+=999;b.roamDataReady(b._macAddr);
+ assert(b._handoff.rxUs==105555 && b._handoff.gapUs==125555 && b._handoff.stage==RTW88RoamSwitch::Handoff::Complete);
  // Reset fixture for a target failure followed by one successful fallback.
  memcpy(b._targetBSS.bssid,oldAP,6);b._roamingCapsValid=true;b._roaming.neighbors.count=1;
  b._roaming.neighborsMs=candidate.observedMs=70000;
  memcpy(b._roaming.neighbors.entries[0].bssid,candidate.bssid,6);b._roaming.neighbors.entries[0].channel=6;
  assert(b.requestRoam(candidate.bssid,70100)==0);
  b._state=0;b.roamSwitchTick(70200);assert(b._roamSwitch.phase==2&&b._roamSwitchResult==2&&b.joins==3);
- assert(!memcmp(b._targetBSS.bssid,oldAP,6));keyed(b);b.roamSwitchTick(70300);
+ assert(!memcmp(b._targetBSS.bssid,oldAP,6));keyed(b);clockUs+=800000;
+ b.roamPortReady();b.roamPortReady();b.roamSwitchTick(70300);
+ assert(b._handoff.attempts==2 && b._handoff.fallbackOK==1 && b._handoff.pmkReuses==2);
+ assert(b._handoff.keyUs==800000 && !b._handoff.rxUs);
+ b.cancelRoamSwitch();b.roamDataReady(b._macAddr);
+ assert(!b._handoff.rxUs && b._handoff.stage==RTW88RoamSwitch::Handoff::Aborted);
  assert(b._roamSwitchResult==4);erased(b);
  // Timeout and fallback timeout terminate; no recurring reconnect loop.
- b._roamSwitch.phase=1;b._roamSwitch.started=100000;b._roamSwitch.pmk[0]=7;
+ b._roamSwitch.phase=1;b._roamSwitch.started=100000;b._roamSwitch.rememberPMK(b._pmk,b._macAddr,100000);
  strcpy(b._roamSwitch.ssid,"Test");memcpy(b._roamSwitch.oldAP,oldAP,6);b._state=2;b._associatedVisible=false;
  b._authenticationWorkerActive=true;
  unsigned prior=b.joins;b.roamSwitchTick(115000);assert(b.joins==prior&&b._connectCancelled);
@@ -137,7 +159,8 @@ int main(){
  for(auto x:b._roamSwitch.pmk)assert(!x);
  b._state=5;b._associatedVisible=true;b._ptkConf=b._gtkConf=&b;
  b.roamSwitchTick(300002);assert(b._roamSwitch.phase==1); // SAE/4-way authorization still pending
- keyed(b);b.roamSwitchTick(300003);assert(b._roamSwitchResult==3);erased(b);
+ keyed(b);clockUs+=500123;b.roamPortReady();assert(b._handoff.pmkReuses==2);
+ b.roamSwitchTick(300003);assert(b._roamSwitchResult==3);erased(b);
  assert(!memcmp(b._password,password,64)); // retained only by the live profile
  memcpy(b._targetBSS.bssid,oldAP,6);candidate.observedMs=361000;
  assert(b.requestRoam(candidate.bssid,361001)==0);

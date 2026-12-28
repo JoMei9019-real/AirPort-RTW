@@ -48,6 +48,57 @@ int main() {
  b.observeBtmTx(reply.data(),reply.size(),true);b.btmTick(1020);
  assert(b.joins==1&&b._roamSwitch.phase==1&&!b._btmPhase);
  assert(b._roamingStats[RTW88Roaming::BtmAcceptTx]==1&&b._roamingStats[RTW88Roaming::BtmSwitchTx]==1);
+ // A matching TX report processed too late must keep the original link.
+ {
+  RTW88BSS c;RTW88IEEE80211 late;init(late,hw,c,50000);receive(late,c,50000);late.btmTick(50001);
+  assert(late._btmPhase==2);auto sent=late.submitted.back();
+  late.observeBtmTx(sent.data(),sent.size(),true);late.btmTick(50251);
+  assert(!late._btmPhase&&!late.disconnects&&!strcmp(late._btmStage,"accept-not-acknowledged"));
+ }
+ // A two-second window permits one directed scan. A slow scan still loses
+ // eligibility when less than one second remains.
+ for(bool slow:{false,true}) {
+  RTW88BSS c;RTW88IEEE80211 s;init(s,hw,c,60000);c.observedMs=1;
+  receive(s,c,60000,20);s.btmTick(60001);
+  assert(s._btmScanned&&s._manualScanChannelCount==1);
+  c.observedMs=60150;s.runManualScan();s.btmTick(slow?61200:60200);
+  assert(!s.disconnects);
+  if(slow)assert(!s._btmPhase&&!strcmp(s._btmStage,"insufficient-join-time"));
+  else assert(s._btmPhase==2 && s._btmOutcome.decisionMs==60200);
+  free(s._scanRequest);
+ }
+ // Complete a hint-only scan on the fast timer. An old cache entry cannot
+ // authorize the switch. On weak links retry with one ordinary full scan.
+ for(bool seen:{false,true}) {
+  RTW88BSS c;RTW88IEEE80211 s;init(s,hw,c,81000);
+  s._rssi=-73;s._roaming.ap.neighborReport=true;s._roaming.neighborsMs=80000;
+  c.channel=36;c.freq=5180;
+  auto &h=s._roaming.neighbors;h.count=5;
+  for(unsigned i=0;i<5;++i){
+   auto &e=h.entries[i];memcpy(e.bssid,c.bssid,6);e.bssid[5]+=i;e.channel=36;
+  }
+  h.entries[1].channel=11; // disabled
+  h.entries[2].channel=6;memcpy(h.entries[2].bssid,s._targetBSS.bssid,6);
+  h.entries[3].channel=116;h.entries[3].hasPreference=true; // explicitly excluded
+  s.autoRoamTick(81000);assert(s._autoNextMs==96000);
+  s.autoRoamTick(96000);
+  assert(s._autoShort && s._manualScanChannelCount==1 && s._manualScanChannels[0]->hw_value==36);
+  assert(s._handoff.hintScans==1 && s._handoff.hintChannels==1 && !s._neighborPlan.count);
+  s.btmTick(96001);assert(s._autoScanPending && !s.joins);
+  if(seen){c.last_seen_scan=s._scanGeneration;c.observedMs=96030;}
+  s.runManualScan();assert(s.parent.scheduled>0);s.btmTick(96200);
+  if(seen) {
+   assert(s.joins==1 && s._autoSwitches==1 && !s._autoFullNext);
+   s._state=0;s.btmTick(96300);assert(s.joins==2&&s._roamSwitch.phase==2);
+  } else {
+   assert(!s.joins && s._autoFullNext && s._autoNextMs==101200);
+   s.autoRoamTick(101200);
+   assert(s._manualScanChannelCount==3 && !s._autoShort && s._handoff.fullFallbacks==1);
+   c.observedMs=1;s.runManualScan();s.btmTick(101800);
+   assert(!s.joins&&!s._autoFullNext&&!s._autoScanPending);
+  }
+  free(s._scanRequest);
+ }
  // ACK of another sequence cannot authorize a disconnect.
  RTW88IEEE80211 noack;init(noack,hw,candidate,2000);receive(noack,candidate,2000);noack.btmTick(2001);
  auto wrong=noack.submitted.back();wrong[22]^=0x10;

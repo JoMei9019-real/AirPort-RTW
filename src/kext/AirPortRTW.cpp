@@ -153,7 +153,7 @@ bool AirPortRTW::start(IOService *provider)
     setProperty("STA_V19_DARWIN_ENOTSUP_FIX", kOSBooleanTrue);
     setProperty("STA_V20_POWERSAVE_PREFLIGHT_FIX", kOSBooleanTrue);
     IOLog("AirPortRTW: start\n");
-    setProperty("DriverBuild", "1.3.2-beta.1");
+    setProperty("DriverBuild", "1.4.0-beta.2");
     setProperty("AUTH_CAPS_SUMMARY", "open,wpa2-psk,wpa2-psk-mixed,wpa2-enterprise,wpa2-ent-mfpc,wpa3-sae,wpa3-sae-h2e,wpa3-transition,pmf-bip");
     setProperty("RX_DEFER_MODE", "controller-workloop");
     _pciDev = OSDynamicCast(IOPCIDevice, provider);
@@ -262,7 +262,7 @@ bool AirPortRTW::start(IOService *provider)
     setProperty("ROAM_AUTO_DISABLED_BY_BOOT_ARG",autoDisabled?kOSBooleanTrue:kOSBooleanFalse);
     int noAWDLHop=0;
     const bool noHopBootArg = PE_parse_boot_argn("-rtwnoawdlhop",&noAWDLHop,sizeof(noAWDLHop));
-    // The 1.3.2-beta.1 line keeps AWDL on the current radio channel by default.
+    // The 1.4.0-beta.2 line keeps AWDL on the current radio channel by default.
     _ieee80211->setAWDLHopsDisabled(true);
     setProperty("AWDL_HOPS_DISABLED_BY_BOOT_ARG",noHopBootArg?kOSBooleanTrue:kOSBooleanFalse);
     setProperty("ROAM_SWITCH_ENABLED",switchEnabled?kOSBooleanTrue:kOSBooleanFalse);
@@ -346,7 +346,7 @@ bool AirPortRTW::start(IOService *provider)
     if(_btmTimer && _workLoop->addEventSource(_btmTimer)!=kIOReturnSuccess) {
         _btmTimer->release();_btmTimer=nullptr;
     }
-    IOLog("AirPortRTW: 1.3.2-beta.1 WPA3-Personal\n");
+    IOLog("AirPortRTW: 1.4.0-beta.2 WPA3-Personal\n");
     IOLog("AirPortRTW: device started successfully\n");
     return true;
 }
@@ -536,7 +536,9 @@ void AirPortRTW::btmTimerFired(OSObject *owner,IOTimerEventSource *timer)
     }
     __atomic_store_n(&self->_diagnosticsInHardware,false,__ATOMIC_SEQ_CST);
     if(self->_shutdown)return;
-    self->publishRoamDiagnostics();
+    // Keep diagnostic string formatting off the fast ACK/scan polling path.
+    // The regular timer still publishes during long-running operations.
+    if(!self->_ieee80211 || !self->_ieee80211->btmPending())self->publishRoamDiagnostics();
     if(self->btmControlAvailable() && self->_ieee80211 && self->_ieee80211->isPowered() && self->_ieee80211->btmPending())
         self->scheduleBtmControl(self->_ieee80211->btmPollMs());
     else timer->cancelTimeout();
@@ -545,6 +547,20 @@ void AirPortRTW::btmTimerFired(OSObject *owner,IOTimerEventSource *timer)
 void AirPortRTW::publishRoamDiagnostics()
 {
     if(_ieee80211) {
+        const auto &handoff=_ieee80211->handoff();
+        setProperty("ROAM_K_HINT_SCANS",uint64_t(handoff.hintScans),32);
+        setProperty("ROAM_K_HINT_CHANNELS",uint64_t(handoff.hintChannels),32);
+        setProperty("ROAM_K_FULL_FALLBACKS",uint64_t(handoff.fullFallbacks),32);
+        setProperty("ROAM_V_DECISION_MS",_ieee80211->btmDecisionMs(),64);
+        setProperty("ROAM_V_ACK_MS",_ieee80211->btmAckMs(),64);
+        setProperty("ROAM_ATTEMPTS",uint64_t(handoff.attempts),32);
+        setProperty("ROAM_TARGET_OK",uint64_t(handoff.targetOK),32);
+        setProperty("ROAM_FALLBACK_OK",uint64_t(handoff.fallbackOK),32);
+        setProperty("ROAM_PMK_REUSES",uint64_t(handoff.pmkReuses),32);
+        setProperty("ROAM_LAST_PHASE",uint64_t(handoff.stage),32);
+        setProperty("ROAM_LAST_KEY_US",handoff.keyUs,64);
+        setProperty("ROAM_LAST_RX_US",handoff.rxUs,64);
+        setProperty("ROAM_LAST_RX_GAP_US",handoff.gapUs,64);
         setProperty("WPA3Stage",uint64_t(_ieee80211->saeStage()),32);
         setProperty("WPA3Error",uint64_t(_ieee80211->saeError()),32);
         setProperty("WPA3Active",_ieee80211->saeActive()?kOSBooleanTrue:kOSBooleanFalse);
@@ -2901,7 +2917,7 @@ __attribute__((__noinline__)) SInt32 AirPortRTW::handleNativeRequest(
         if (request_number == APPLE80211_IOC_DRIVER_VERSION) {
             char label[sizeof(d->string)] = {};
             strlcpy(label, chip, sizeof(label));
-            strlcat(label, " (AirPortRTW 1.3.2-beta.1)", sizeof(label));
+            strlcat(label, " (AirPortRTW 1.4.0-beta.2)", sizeof(label));
             d->string_len = (uint16_t)strlcpy(d->string, label, sizeof(d->string));
         } else {
             d->string_len = (uint16_t)strlcpy(d->string, chip, sizeof(d->string));

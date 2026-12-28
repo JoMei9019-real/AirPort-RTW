@@ -12,8 +12,8 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '1.3.2'
-BUILD = VERSION + '-beta.1'
+VERSION = '1.4.0'
+BUILD = VERSION + '-beta.2'
 NOTICES = {
     'LICENSE': 'GPL-2.0.txt',
     'NOTICE.md': 'NOTICE.md',
@@ -33,7 +33,7 @@ def verify(path):
         assert not any(name.lower().endswith(('.zip', '.tar', '.gz')) for name in names)
         info = plistlib.loads(archive.read('AirPortRTW.kext/Contents/Info.plist'))
         assert info['CFBundleVersion'] == info['CFBundleShortVersionString'] == VERSION
-        assert info['CFBundleGetInfoString'] == f'AirPortRTW {VERSION} Beta 1'
+        assert info['CFBundleGetInfoString'] == f'AirPortRTW {VERSION} Beta 2'
         binary_name = 'AirPortRTW.kext/Contents/MacOS/AirPortRTW'
         binary = archive.read(binary_name)
         assert struct.unpack_from('<II', binary) == (0xfeedfacf, 0x1000007), 'Expected thin x86_64 Mach-O'
@@ -41,13 +41,16 @@ def verify(path):
         assert BUILD.encode() + b'\0' in binary
         assert b' (AirPortRTW ' + BUILD.encode() + b')' in binary
         assert b'RX_QOS_HT_CONTROL_FRAMES' in binary
+        for key in (b'ROAM_K_HINT_SCANS', b'ROAM_V_ACK_MS', b'ROAM_PMK_REUSES',
+                    b'ROAM_LAST_KEY_US', b'ROAM_LAST_RX_US', b'ROAM_LAST_RX_GAP_US'):
+            assert key in binary, key
         for key in (b'TX_QUEUE_CAPACITY_TARGET', b'TX_QUEUE_PEAK', b'TX_GATE_DEPTH_CHECKS', b'TX_START_CALLS'):
             assert key in binary, key
         assert archive.getinfo(binary_name).external_attr >> 16 & 0o111, 'Missing executable mode'
         for name in NOTICES.values():
             assert archive.read('AirPortRTW.kext/Contents/Resources/Notices/' + name)
         boot_args = archive.read('BOOT-ARGS.txt').decode('utf-8')
-        assert boot_args.startswith(f'AirPort-RTW {VERSION} Beta 1 - ')
+        assert boot_args.startswith(f'AirPort-RTW {VERSION} Beta 2 - ')
         source = (ROOT / 'src/kext/AirPortRTW.cpp').read_text()
         parsed = set(re.findall(r'PE_parse_boot_argn\("([^"]+)"', source))
         documented = set(re.findall(r'^(-?rtw[a-z0-9]+)$', boot_args, re.M))

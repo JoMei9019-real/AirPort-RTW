@@ -49,7 +49,7 @@ pre = r'''
 #include "RTW88Enterprise.hpp"
 #include "RTW88WPA3.hpp"
 #include "RTW88AssocWire.hpp"
-#include "RTW88Roaming.hpp"
+#include "RTW88RoamSwitch.hpp"
 #include <cassert>
 #include <cstdlib>
 #include <cstdio>
@@ -119,7 +119,9 @@ struct Parent{bool up=false;unsigned ups=0,downs=0;
 struct Delegate{unsigned assoc=0;void rtw88Event(int,void*){++assoc;}};
 '''
 declarations = r'''
+uint64_t roamMicros(){return 7000000;}
 struct RTW88IEEE80211{
+ RTW88RoamSwitch::Transaction _roamSwitch;
  bool _associatedVisible=false,_powered=true,_connectCancelled=false,_disconnectVoluntary=false,_awdlOffChannel=false;
  bool _roamScanWorkerPending=false,_roamSwitchInternal=false,_manualScanAbort=false;
  uint64_t _rxNoiseSample=0;
@@ -234,6 +236,23 @@ int main(){
   assert(b._manualScanAbort&&b._state==RTW88_STATE_SCANNING&&b._manualScanChannelCount==39&&scheduled==before);
   assert(b._deferredConnectPending);b._state=RTW88_STATE_IDLE;b._manualScanChannelCount=0;b.resumeDeferredJoin();
   assert(b._state==RTW88_STATE_AUTHENTICATING&&scheduled==before+1&&b._saeMode==sae);
+ }
+ // Verify the exact PMK, BSS and station again on both join paths.
+ for(bool fallback:{false,true})for(unsigned mismatch=0;mismatch<=6;++mismatch){
+  RTW88IEEE80211 b;auto next=network("home",2);b._bssList=&next;
+  memcpy(next.ies,psk,sizeof(psk));next.ies_len=sizeof(psk);next.akm=0xfac02;
+  auto &txn=b._roamSwitch;b._roamSwitchInternal=true;txn.phase=fallback?2:1;
+  strcpy(txn.ssid,"home");memcpy(fallback?txn.oldAP:txn.target,next.bssid,6);
+  uint8_t key[32]={7};txn.rememberPMK(key,b._macAddr,6900);
+  if(mismatch==1)++b._macAddr[5];
+  if(mismatch==2)++next.bssid[5];
+  if(mismatch==3)txn.ssid[1]='x';
+  if(mismatch==4)next.ies_len=0;
+  if(mismatch==5)txn.cachedAt=7001;
+  unsigned before=scheduled;
+  int rc=b.cmdConnect("home",nullptr,mismatch==6?key:txn.pmk,next.bssid,false,false);
+  if(mismatch)assert(rc==kIOReturnUnsupported&&scheduled==before&&!b._pmkProvided);
+  else assert(!rc&&b._pmkProvided&&b._pmk[0]==7&&scheduled==before+1);
  }
  RTW88AssocWire::Personal request={};request.lower=1;request.upper=8;request.cipher=10;
  request.ssidLength=3;memcpy(request.ssid,"iot",3);request.keyLength=8;memcpy(request.key,"password",8);

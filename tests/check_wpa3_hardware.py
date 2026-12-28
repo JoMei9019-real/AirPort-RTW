@@ -51,6 +51,7 @@ struct RTW88IEEE80211{
  Parent parent;Parent*_parent=&parent;Timer timer;Timer*_timer=&timer;Delegate*_delegate=nullptr;
  bool authenticationCancelled(){return false;}void failJoin(const char*){failed=true;_sae.authorized=false;}
  void roamTrace(const char*,unsigned=0){}
+ void roamPortReady(){assert(_sae.authorized&&!_sae.pending);}
  bool abortActiveScan(bool wait){assert(!wait);++scanAborts;_manualScanAbort=true;return true;}
  void startTxAggregation(){++aggregations;}
  bool txDataFrame(mbuf_t p){if(p->data.size()==113&&p->data[19]==3&&p->data[20]==8){

@@ -24,7 +24,7 @@ rx = (root / 'src/compat/rtw88_rx.c').read_text()
 assert not re.search(r'IOLog\([^;]*ssid=%s', backend), 'Plaintext ssid=%s leaked in IOLog'
 assert 'chip == &rtw8822c_hw_spec' in backend
 assert 'chip == &rtw8822b_hw_spec' in backend
-assert 'setProperty("DriverBuild", "1.3.2-beta.1")' in controller
+assert 'setProperty("DriverBuild", "1.4.0-beta.2")' in controller
 assert 'auto-skip-scan-strong-5g' in backend
 assert 'strong-5g-reject-2g' in backend
 assert '_awdlReceiveMode && _awdlChannel && !_awdlHopsDisabled' in backend
@@ -62,7 +62,7 @@ code = r'''
 #include "RTW88Enterprise.hpp"
 #include "RTW88WPA3.hpp"
 #include "RTW88AssocWire.hpp"
-#include "RTW88Roaming.hpp"
+#include "RTW88RoamSwitch.hpp"
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -99,7 +99,9 @@ struct Parent{
  void setLinkStatus(int){}
 };
 enum {kIONetworkLinkValid=1};
+uint64_t roamMicros(){return 7000000;}
 struct RTW88IEEE80211{
+ RTW88RoamSwitch::Transaction _roamSwitch;
  struct {bool scanOwned=false;unsigned scanMode=0,index=0;struct{struct{uint8_t ssidLength=0,ssid[32]={};}entries[1];}requests;} _rm;
  RTW88State _state=RTW88_STATE_IDLE,_scanReturnState=RTW88_STATE_IDLE;
  bool _powered=true,_hiddenProbeAttempted=false,_roamSwitchInternal=false;

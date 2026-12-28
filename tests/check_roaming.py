@@ -69,6 +69,7 @@ struct RTW88IEEE80211 {
  void rrmReceive(const uint8_t*,uint32_t,uint64_t){}
  void rrmTick(uint64_t){}
  void rrmCancel(const char*){_rm.phase=0;}
+ bool _autoShort=false,_autoFullNext=false;
  bool _autoRoamEnabled=false,_autoScanPending=false,_stationNeighborReport=false;uint64_t _autoNextMs=0;
  uint32_t _autoScanGeneration=0,_autoScans=0,_autoSwitches=0;const char *_autoStage="disabled";
  ParseDiagnostic _neighborDiagnostic;const char *_neighborReject="none";

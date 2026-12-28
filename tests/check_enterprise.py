@@ -36,7 +36,7 @@ assert 'cmdConnect(ssid, nullptr, pmk, bssid, enterprise, false, station)' in co
 assert 'key->key_cipher_type == RTW88Enterprise::AppleMsk' in controller
 assert 'RTW88Enterprise::auth(' in controller
 pre = r'''
-#include "RTW88Enterprise.hpp"
+#include "RTW88RoamSwitch.hpp"
 #include "RTW88WPA3.hpp"
 #include "RTW88Lifecycle.hpp"
 #include <cassert>
@@ -84,6 +84,9 @@ struct RTW88IEEE80211 {
  void wakeTrace(const char*){}
  void recordTxEvent(unsigned i){++_queueTrace.events[i];}
  bool staTxBlockedByScan()const{return _state==RTW88_STATE_SCANNING&&_scanReturnState==RTW88_STATE_CONNECTED&&_manualScanChannelCount&&!_manualScanOnHomeChannel;}
+ RTW88RoamSwitch::Handoff _handoff;
+ void roamPortReady(){assert(!_enterprise);}
+ void roamDataReady(const uint8_t*){}
  uint32_t _roamDataRx=0;void roamTrace(const char*,uint32_t=0){}
  bool _saeMode=false;struct {bool authorized=false;} _sae;void clearWPA3(){}void wpa3Eapol(const uint8_t*,uint32_t){}
  bool _powered=true,_associatedVisible=true,_enterprise=true,_enterpriseAuthorized=false;

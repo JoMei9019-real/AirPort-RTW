@@ -14,9 +14,9 @@ pre=pre.replace('template<class... T> void IOLog(const char *, T...) {}',r'''
 #include <string>
 std::string logs;
 void IOLog(const char *fmt,...) { char out[1024];va_list a;va_start(a,fmt);vsnprintf(out,sizeof(out),fmt,a);va_end(a);logs+=out; }
-uint64_t ticks=1000000000;uint64_t mach_absolute_time(){return ticks;}
-void absolutetime_to_nanoseconds(uint64_t t,uint64_t *n){*n=t;}
+uint64_t ticks=1000000000;
 ''')
+pre=pre.replace('uint64_t mach_absolute_time(){return clockUs*1000;}', 'uint64_t mach_absolute_time(){return ticks;}')
 pre=pre.replace('int hw_value=6,center_freq=2437,flags=0;', 'int hw_value=6,center_freq=2437,flags=0,band=0;')
 pre=pre.replace('int n_channels=1;Channel channels[1];','int n_channels=4,band=0;Channel channels[4]={{6,2437,0,0},{11,2462,1,0},{36,5180,0,1},{116,5580,6,1}};')
 pre=pre.replace('struct Hw{Wiphy*wiphy;struct {struct {Channel *chan=nullptr;} chandef;} conf;};',r'''
@@ -157,6 +157,26 @@ int main() {
  assert(!beaconProof(0x4080,0,0x11,116,5580,true,ap,ap));
  b.copyRoamDiagnostics(out,sizeof(out),50010);assert(strstr(out,"ap[0]=")&&strstr(out,"recommended_bssid="));
  free(b._scanRequest);
+ // Keep the four highest-priority distinct channels. A later duplicate
+ // can improve its channel's priority without displacing another candidate.
+ {
+  NeighborPlan plan;RTW88Roaming::Session s;s.ap.neighborReport=true;s.neighborsMs=100;
+  const uint8_t channels[]={1,6,36,44,48,1,6,144,0};
+  s.neighbors.count=sizeof(channels);
+  for(unsigned i=0;i<sizeof(channels);++i){
+   auto &e=s.neighbors.entries[i];e.bssid[0]=2;e.bssid[5]=uint8_t(i+1);e.channel=channels[i];
+   e.hasPreference=true;e.preference=i+1;
+  }
+  s.neighbors.entries[7].bssid[0]=1;
+  auto allowed=[](unsigned,unsigned){return true;};
+  uint8_t home[6]={2,1,2,3,4,5};
+  plan.build(s,30099,home,allowed);assert(plan.count==4);
+  assert(plan.channels[0]==6&&plan.channels[1]==1&&plan.channels[2]==48&&plan.channels[3]==44);
+  ieee80211_channel *other[]={&band.channels[3]};assert(plan.narrow(other,1)==1&&other[0]==&band.channels[3]);
+  plan.build(s,30100,home,allowed);assert(!plan.count);
+  plan.build(s,99,home,allowed);assert(!plan.count);
+  s.ap.neighborReport=false;plan.build(s,101,home,allowed);assert(!plan.count);
+ }
  // The 5 GHz guard includes -65 dBm. Weak 5 GHz and healthy 2.4 GHz still scan.
  {
   RTW88IEEE80211 guard;guard._hw=&hw;guard._targetBSS.channel=36;

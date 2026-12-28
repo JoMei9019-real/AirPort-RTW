@@ -1,17 +1,17 @@
-# AirPort-RTW 1.3.2 Beta 1
+# AirPort-RTW 1.4.0 Beta 2
 
 A Wi-Fi driver for supported Realtek PCIe cards on x86_64 Hackintosh systems.
 It works with the normal macOS Wi-Fi menu.
 
-**Test build for transmit queue behavior, 5 GHz roaming and channel selection.**
-The changes adapt [AbyanDimas’s HP 14s work](https://github.com/AbyanDimas/AirPort-RTW/commit/fb72eaf6f39566c9af55cd6915d1bc8bcfd9291a)
-for this branch. Performance on the RTL8821CE still needs hardware testing.
-A larger queue can raise latency during uploads. Compare both ping and
-`TX_QUEUE_DROPS` under the same load before drawing conclusions.
+**1.4.0 Beta 2 tests roaming between access points on the same network.**
+It builds on 1.3.2 Beta 1, including the [HP 14s improvements by AbyanDimas](https://github.com/AbyanDimas/AirPort-RTW/commit/fb72eaf6f39566c9af55cd6915d1bc8bcfd9291a).
+The driver now tries up to four channels from a fresh 802.11k report first,
+checks 802.11v responses sooner and records the receive gap during a switch.
+See the [roaming test guide](docs/ROAMING.md#measure-a-switch-in-beta-2) for the counters.
 
-The beta also adds directed hidden-network scans, country-dependent scan
-flags and IORegistry measurements for channel width and Bluetooth coexistence.
-Enhanced Open (OWE) is recognized but remains unsupported.
+This branch keeps the 1.3.2 security selection on mixed WPA2/WPA3 networks.
+The 1.4.0 Beta 1 experiment with Fast Transition and forced WPA2 is removed.
+Test with a backup EFI. Real-world latency on the RTL8821CE still needs measurement.
 
 [Stable download 1.3.1](https://github.com/JoMei9019-real/AirPort-RTW/releases/tag/v1.3.1)
 · [Installation guide](docs/INSTALLATION.md)
@@ -49,7 +49,7 @@ guarantee compatibility with every laptop or EFI configuration.
 ## Install or update
 
 1. Back up your working EFI folder and keep a way to restore it.
-2. For this beta, extract **AirPortRTW-1.3.2-beta.1.zip** from the build artifacts.
+2. For this beta, extract **AirPortRTW-1.4.0-beta.2.zip** from the build artifacts.
    Keep a bootable backup of the working EFI before changing the kext.
    The ZIP contains the kext and `BOOT-ARGS.txt`. Guides are available online.
    The “Source code” downloads do not contain a ready-to-use driver.
@@ -69,7 +69,7 @@ To check which build is loaded, run this in Terminal:
 ioreg -r -c AirPortRTW -l | grep DriverBuild
 ```
 
-For this beta, the result should show `1.3.2-beta.1`.
+For this beta, the result should show `1.4.0-beta.2`.
 
 ## Bluetooth on macOS Tahoe 26.7.5
 
@@ -133,8 +133,7 @@ When [reporting a problem](https://github.com/JoMei9019-real/AirPort-RTW/issues)
 include your Wi-Fi card, macOS version, loaded build, and steps to reproduce it.
 Logs help; remove private information before sharing them.
 
-Developers can use the [build guide](docs/BUILDING.md). Development of 1.3.2
-continues on `1.3.2-beta`. The `1.0.0-beta` branch now tracks 1.4.0.
+Developers can use the [build guide](docs/BUILDING.md). The `1.0.0-beta` branch tracks 1.4.0. The earlier series continues on `1.3.2-beta`.
 Use a published release for normal installation.
 
 AirPort-RTW builds on Feixiao's rtw88 macOS port and native IO80211 work from

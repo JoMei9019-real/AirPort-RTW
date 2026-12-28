@@ -1,4 +1,4 @@
-# Roaming in AirPort-RTW 1.3.2 Beta 1
+# Roaming in AirPort-RTW 1.4.0 Beta 2
 
 Roaming means switching between access points on the same Wi-Fi network.
 For example, your laptop can move from one repeater to another as you walk
@@ -52,7 +52,7 @@ Open Terminal and run:
 ioreg -r -c AirPortRTW -l | grep DriverBuild
 ```
 
-For this release, the result should show `1.3.2 Beta 1`.
+For this beta, the result should show `1.4.0-beta.2`.
 
 ## Try roaming
 
@@ -72,14 +72,57 @@ running, and whether Internet access recovered. Include your card, macOS
 version and loaded driver build. Remove private information from any logs
 or screenshots before sharing them.
 
+## Measure a switch in Beta 2
+
+Keep incoming traffic active as you move between access points. Compare the
+following values before and after the walk. Counters start when the driver loads.
+A zero change in `ROAM_ATTEMPTS` means the driver did not initiate a switch.
+This test does not measure a reconnect initiated by macOS.
+
+```sh
+ioreg -r -c AirPortRTW -l -w0 | grep -E '"ROAM_(K_HINT_SCANS|K_HINT_CHANNELS|K_FULL_FALLBACKS|V_DECISION_MS|V_ACK_MS|ATTEMPTS|TARGET_OK|FALLBACK_OK|PMK_REUSES|LAST_PHASE|LAST_KEY_US|LAST_RX_US|LAST_RX_GAP_US)"'
+```
+
+| IORegistry field | What it measures |
+| --- | --- |
+| `ROAM_K_HINT_SCANS`, `ROAM_K_HINT_CHANNELS` | Number of shortened scans and channel count of the last one |
+| `ROAM_K_FULL_FALLBACKS` | Full scans started after a shortened search proved insufficient |
+| `ROAM_V_DECISION_MS`, `ROAM_V_ACK_MS` | Time to decide on a BTM request, then time until the driver observes the response ACK. Zero can also mean no measurement |
+| `ROAM_ATTEMPTS`, `ROAM_TARGET_OK`, `ROAM_FALLBACK_OK` | Switches started, local keys ready on the target, local keys ready back on the original AP |
+| `ROAM_PMK_REUSES` | WPA2 switches or returns reaching local key readiness with the transaction's PMK |
+| `ROAM_LAST_PHASE` | 0 idle, 1 joining, 2 keys ready, 3 first data received, 4 measurement interrupted |
+| `ROAM_LAST_KEY_US` | Microseconds from teardown start until the local controlled port opens |
+| `ROAM_LAST_RX_US` | Microseconds from teardown start until first inbound unicast data for the station |
+| `ROAM_LAST_RX_GAP_US` | Microseconds between the last such frame before teardown and first after key setup. Zero if either sample is missing |
+
+The receive measurements exclude EAPOL and group frames. A return to the
+original AP includes the failed attempt. Both receive times include any idle
+time without traffic. They reflect delivery at the driver, so also check packet
+loss and reachability. Local WPA2 key readiness records M4 submission and
+cannot confirm the AP accepted it.
+
+The WPA2-Personal path already reused its PMK. Beta 2 rechecks the station
+address, network name, target BSSID and security profile before reusing it.
+The temporary copy is limited to one switch and one possible return, with a
+30-second reuse limit. The four-way handshake remains required. No keys are
+shared across profiles or persisted. WPA3 continues to use fresh SAE.
+
 ## What 802.11k and 802.11v add
 
 **802.11k** lets the driver request a list of nearby access points. Supported
-Beacon Measurements can also describe nearby APs; this part is experimental.
+The first automatic search can use up to four distinct, enabled channels
+from reports younger than 30 seconds. A switch still needs a compatible AP
+observed during that scan. If the link is weak or no usable AP is available,
+the driver can try one ordinary scan. Without usable hints it uses the usual
+channel list. DFS and passive scanning requirements still apply.
+Beacon Measurements can also describe nearby APs and remain experimental.
 
 **802.11v** lets a router suggest a different access point. The driver checks
-the suggestion and can accept or decline it. It does not blindly follow
-the router's recommendation.
+the suggestion, allows a single directed scan with at least 1.6 seconds
+remaining, and polls for the acceptance ACK every 5 ms for up to 250 ms.
+Before disconnecting it rechecks the target and the ACK deadline. A completed
+scan normally wakes the controller within a few milliseconds. The periodic
+timer remains available if that notification is missed.
 
 These are the implemented roaming-related functions, not every optional
 feature of either standard. A router showing “11k” or “11v” confirms advertised

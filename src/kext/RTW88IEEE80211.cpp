@@ -722,6 +722,8 @@ void RTW88IEEE80211::clearKeys()
 {
     _enterpriseM4.reset();
     clearWPA3();
+    _handoff.lastTicks=0;
+    if(_handoff.stage==RTW88RoamSwitch::Handoff::AwaitData)_handoff.stop();
     resetRoamingState();
     if (_powered && _hw && _hw->ops && _hw->ops->set_key) {
         if (_ptkConf && _ptkConf->hw_key_idx != 0xff)
@@ -2232,6 +2234,7 @@ void RTW88IEEE80211::deliverEthernet(const uint8_t *da, const uint8_t *sa,
         return;
     }
     _parent->injectRxFrame(m);
+    if(ethertype!=ETH_P_PAE)roamDataReady(ehdr);
     if(ethertype!=ETH_P_PAE && _wakeTrace.active && _wakeTrace.points[RTW88Lifecycle::Keys])
         wakeTrace("first-data");
     if(ethertype!=ETH_P_PAE)__atomic_add_fetch(&_roamDataRx,1U,__ATOMIC_RELAXED);
@@ -2935,6 +2938,12 @@ IOReturn RTW88IEEE80211::startScanInternal(uint16_t roamChannel,
         }
     }
 
+    if(discovery && !_rm.scanOwned && _neighborPlan.count) {
+        const int limited=_neighborPlan.narrow(chans,n_chans);
+        _autoShort=limited<n_chans;
+        if(_autoShort)_handoff.hintChannels=unsigned(limited);
+        n_chans=limited;
+    }
     if (n_chans == 0) {
         IOLog("rtw88: scan has no enabled channels\n");
         _state = returnState;
@@ -3107,6 +3116,9 @@ void RTW88IEEE80211::runManualScan()
     /* scanDone restores/calibrates the home channel and clears AP power-save
      * once, including an aborted scan, before notifying IO80211. */
     scanDone(_manualScanAbort, true);
+    // Notify the fenced controller before dropping the worker lifetime pin.
+    // The timer rechecks generation and worker ownership before using results.
+    if(roamWorker && !rmWorker && _parent)_parent->scheduleBtmControl(5);
     if(rmWorker)_rm.scanOwned=false;
     if(roamWorker)__atomic_store_n(&_roamScanWorkerPending,false,__ATOMIC_RELEASE);
 }
@@ -3144,6 +3156,12 @@ void RTW88IEEE80211::failJoin(const char *stage)
     if (_delegate && _delegate->deferWorkerEvent(kRTW88EventDisconnected,_scanGeneration,0))return;
     if (_parent) _parent->setLinkStatus(kIONetworkLinkValid);
     if (_delegate) _delegate->rtw88Event(kRTW88EventDisconnected, nullptr);
+}
+
+static uint64_t roamMicros(uint64_t ticks=mach_absolute_time())
+{
+    uint64_t ns=0;absolutetime_to_nanoseconds(ticks,&ns);
+    return ns/1000ULL;
 }
 
 IOReturn RTW88IEEE80211::cmdConnect(const char *ssid, const char *password, const uint8_t *pmk,
@@ -3268,6 +3286,18 @@ IOReturn RTW88IEEE80211::cmdConnect(const char *ssid, const char *password, cons
     _curBssTim = false;
     _rssi = target->rssi < 0 && target->rssi >= -127 ? target->rssi : -100;
     IOLockUnlock(_bssLock);
+
+    // Validate the actual BSS copy again, including on fallback. A cache
+    // update between the preflight and the join must not change the profile.
+    if(_roamSwitchInternal && !sae) {
+        const auto &txn=_roamSwitch;
+        const uint8_t *expected=txn.phase==1?txn.target:txn.oldAP;
+        if(pmk!=txn.pmk || externalSupplicant || !txn.reusable(_macAddr,roamMicros()/1000ULL) ||
+           memcmp(_targetBSS.bssid,expected,6) || strnlen(txn.ssid,33)!=wantedLen ||
+           memcmp(txn.ssid,_targetBSS.ssid,wantedLen) ||
+           !RTW88RoamSwitch::security(_targetBSS.ies,_targetBSS.ies_len))
+            return kIOReturnUnsupported;
+    }
 
     /* The reference IO80211 driver drives association from the Apple80211 AUTH/RSN request,
      * not solely from security metadata recovered during scan.  Do the same:
@@ -4601,6 +4631,7 @@ void RTW88IEEE80211::handleEAPOL(const uint8_t *data, uint32_t len)
         _associatedVisible = true;
         _state = RTW88_STATE_CONNECTED;
         _timer->cancelTimeout();
+        roamPortReady();
         if (_parent)
             _parent->setLinkStatus(kIONetworkLinkActive | kIONetworkLinkValid);
         if (!duplicate) startTxAggregation();   /* keys are installed — negotiate uplink A-MPDU */
@@ -4764,7 +4795,7 @@ void RTW88IEEE80211::resetRoamingState()
 {
     rrmCancel("link-reset");_rm.advertised=false;_rm.clockTSF=0;_rm.clockUs=0;
     cancelBTM("link-reset");_stationBTM=false;
-    _autoScanPending=false;_autoNextMs=0;_autoStage="waiting-link";
+    _autoFullNext=_autoShort=_autoScanPending=false;_autoNextMs=0;_autoStage="waiting-link";
     _stationNeighborReport=false;
     if (roamScanActive()) {
         __atomic_store_n(&_roamScanResult, 3U, __ATOMIC_RELAXED);
@@ -5199,7 +5230,7 @@ void RTW88IEEE80211::queueBtm(const RTW88Roaming::BtmRequest &request,uint64_t n
     }
     // Let the sole scanner finish its current ownership. Do not cancel an
     // in-flight RM scan or launch a competing worker from this RX callback.
-    _autoScanPending=false;_autoNextMs=nowMs+60000;
+    _autoFullNext=_autoShort=_autoScanPending=false;_autoNextMs=nowMs+60000;
     const uint64_t lifetime=RTW88Roaming::btmLifetimeMs(request,_targetBSS.beacon_interval);
     _btmDeadline=nowMs+lifetime;
     if(lifetime<1000){_btmOutcome.decisionMs=nowMs;rejectBtm(7,"deadline-too-short");return;}
@@ -5257,7 +5288,13 @@ void RTW88IEEE80211::btmTick(uint64_t nowMs)
 {
     rrmTick(nowMs);
     using namespace RTW88RoamSwitch;
-    if(!_btmPhase)return;
+    if(!_btmPhase) {
+        // Consume a completed scan without waiting for the diagnostic tick.
+        // Bound join failure detection to the existing control poll interval.
+        if(_roamSwitch.phase)roamSwitchTick(nowMs);
+        else if(_autoScanPending && !roamScanActive())autoRoamTick(nowMs);
+        return;
+    }
     if(!_autoRoamEnabled || !_parent || !_parent->roamingActionsAllowed() || !_powered ||
        !_associatedVisible || memcmp(_btmSource,_targetBSS.bssid,6)) {
         cancelBTM("link-or-power-changed");return;
@@ -5269,6 +5306,7 @@ void RTW88IEEE80211::btmTick(uint64_t nowMs)
         return;
     }
     if(_btmPhase==2) {
+        if(nowMs>=_btmAckDeadline){cancelBTM("accept-not-acknowledged");return;}
         if(__atomic_load_n(&_btmAckIdentity,__ATOMIC_ACQUIRE)==_btmReplyIdentity) {
             _btmOutcome.ackMs=nowMs;
             uint8_t target[6];memcpy(target,_btmTarget,6);
@@ -5283,7 +5321,7 @@ void RTW88IEEE80211::btmTick(uint64_t nowMs)
             else _btmStage="switch-rejected-after-ack";
             _btmOutcome.stage=_btmStage;
             _btmOutcome.reason=_roamReason;_btmOutcome.result=_roamRequestReturn;
-        } else if(nowMs>=_btmAckDeadline)cancelBTM("accept-not-acknowledged");
+        }
         return;
     }
     const bool scanning=roamScanActive() || _manualScanChannelCount ||
@@ -5326,7 +5364,9 @@ void RTW88IEEE80211::btmTick(uint64_t nowMs)
     }
     const bool strong5g=band5(channelFrequency(_targetBSS.channel)) && _rssi>=-65 && _rssi<0;
     bool skipped2g=false;
-    if(!_btmScanned && _btmDeadline-nowMs>=4500) {
+    // Only one channel, at most 180 ms dwell plus home restoration. Reserve
+    // 600 ms for the scan and recheck the 1 s join budget on completion.
+    if(!_btmScanned && _btmDeadline-nowMs>=1600) {
         const RTW88Roaming::Candidate *hint=nullptr;
         for(unsigned i=0;i<_btmRequest.candidates.count;++i) {
             const auto &c=_btmRequest.candidates.entries[i];
@@ -5367,9 +5407,27 @@ unsigned RTW88IEEE80211::copyRoamNeighbors(uint8_t *out) const
     return _roaming.neighbors.count;
 }
 
+void RTW88IEEE80211::roamPortReady()
+{
+    if(!_roamSwitch.phase || !_ptkConf || !_gtkConf || _enterprise || _externalSupplicant ||
+       _saeMode!=_roamSwitch.sae || (_saeMode && (!_sae.authorized || _sae.pending)))return;
+    if(_handoff.ready(roamMicros(),_targetBSS.bssid,_roamSwitch.phase,_saeMode) && _parent)
+        _parent->scheduleBtmControl(1);
+}
+
+void RTW88IEEE80211::roamDataReady(const uint8_t *da)
+{
+    if(!_roamSwitchEnabled || !_associatedVisible || (da[0]&1) || memcmp(da,_macAddr,6))return;
+    _handoff.lastTicks=mach_absolute_time();
+    if(_handoff.stage==RTW88RoamSwitch::Handoff::AwaitData)
+        _handoff.received(roamMicros(_handoff.lastTicks),_targetBSS.bssid);
+}
+
 void RTW88IEEE80211::cancelRoamSwitch()
 {
-    if(_roamSwitchInternal || !_roamSwitch.phase)return;
+    if(_roamSwitchInternal)return;
+    _handoff.stop();
+    if(!_roamSwitch.phase)return;
     roamTrace("switch-canceled");
     _roamSwitch.clear();
     __atomic_store_n(&_roamSwitchResult,6U,__ATOMIC_RELAXED);
@@ -5555,6 +5613,7 @@ IOReturn RTW88IEEE80211::selectRoamTarget(uint64_t nowMs)
     if(bestRank>-10000)memcpy(_roamRecommended,_targetBSS.bssid,6);
     IOLockLock(_bssLock);
     for(const RTW88BSS *b=_bssList;b;b=b->next) {
+        if(_autoShort && b->last_seen_scan!=_autoScanGeneration)continue;
         if(!memcmp(b->bssid,_targetBSS.bssid,6) || roamBSSReason(*b,nowMs)!=Ready)continue;
         if(band5(b->freq)==current5 && _rssi>=MinimumRSSI && _rssi<0 && b->rssi<_rssi+SameBandGain)continue;
         const int score=rank(b->freq,b->rssi);
@@ -5570,19 +5629,19 @@ IOReturn RTW88IEEE80211::selectRoamTarget(uint64_t nowMs)
 
 void RTW88IEEE80211::autoRoamTick(uint64_t nowMs)
 {
-    // Existing five-second controller timer, with its PM interlock held.
-    // No new timer, thread, polling loop or waits for an auth/scan worker.
+    // Both periodic discovery and scan completion run on the PM-fenced
+    // controller. Never wait here for an authentication or scan worker.
     if(!_autoRoamEnabled){_autoStage="disabled";return;}
     if(_btmPhase){_autoStage="btm-pending";return;}
     if(_rm.phase){_autoStage="radio-measurement-pending";return;}
     if(_roaming.pending){_autoStage="neighbor-response-pending";return;}
     if(!_roamingAssistEnabled || !_roamSwitchEnabled || !_parent ||
        !_parent->roamingActionsAllowed() || !_powered) {
-        _autoScanPending=false;_autoNextMs=0;_autoStage="waiting-link-or-power";return;
+        _autoFullNext=_autoShort=_autoScanPending=false;_autoNextMs=0;_autoStage="waiting-link-or-power";return;
     }
     if(_roamSwitch.phase){_autoStage="switching";return;}
     if(!_associatedVisible || authenticationCancelled()) {
-        _autoScanPending=false;_autoNextMs=0;_autoStage="waiting-link";return;
+        _autoFullNext=_autoShort=_autoScanPending=false;_autoNextMs=0;_autoStage="waiting-link";return;
     }
     if(_autoScanPending) {
         if(roamScanActive() || _manualScanChannelCount ||
@@ -5590,10 +5649,20 @@ void RTW88IEEE80211::autoRoamTick(uint64_t nowMs)
         _autoScanPending=false;_autoNextMs=nowMs+60000;
         if(_scanGeneration!=_autoScanGeneration ||
            __atomic_load_n(&_roamScanResult,__ATOMIC_RELAXED)!=2) {
-            _autoStage="scan-aborted-or-replaced";roamTrace("auto-scan-discarded");return;
+            _autoShort=false;_autoStage="scan-aborted-or-replaced";roamTrace("auto-scan-discarded");return;
         }
-        if(selectRoamTarget(nowMs)!=kIOReturnSuccess){_autoStage="no-eligible-target";return;}
-        if(!memcmp(_roamRecommended,_targetBSS.bssid,6)) {
+        const bool limited=_autoShort;
+        const IOReturn selected=selectRoamTarget(nowMs);
+        _autoShort=false;
+        if(selected!=kIOReturnSuccess || !memcmp(_roamRecommended,_targetBSS.bssid,6)) {
+            // A partial report can miss the best AP. Retry once with normal
+            // discovery if no candidate was usable or the link is weak.
+            if(limited && (_roamReason==RTW88RoamSwitch::NoCandidate ||
+               (_roamReason==RTW88RoamSwitch::KeepCurrent && _rssi<-65))) {
+                _autoFullNext=true;_autoNextMs=nowMs+RTW88RoamSwitch::ScanIntervalMs;
+                _autoStage="full-scan-pending";roamTrace("auto-expand-search");return;
+            }
+            if(selected!=kIOReturnSuccess){_autoStage="no-eligible-target";return;}
             _autoStage="current-ap-preferred";roamTrace("auto-keep-current");return;
         }
         uint8_t target[6];memcpy(target,_roamRecommended,6);
@@ -5605,7 +5674,11 @@ void RTW88IEEE80211::autoRoamTick(uint64_t nowMs)
     if(_state!=RTW88_STATE_CONNECTED || roamScanActive() || _manualScanChannelCount ||
        __atomic_load_n(&_roamScanWorkerPending,__ATOMIC_ACQUIRE) ||
        __atomic_load_n(&_authenticationWorkerActive,__ATOMIC_ACQUIRE))return;
-    if(!_autoNextMs){_autoNextMs=nowMs+30000;_autoStage="warming-up";return;}
+    if(!_autoNextMs){
+        const bool hints=_roaming.ap.neighborReport && _roaming.neighbors.count &&
+            RTW88RoamSwitch::fresh(nowMs,_roaming.neighborsMs);
+        _autoNextMs=nowMs+(hints?15000:30000);_autoStage="warming-up";return;
+    }
     if(nowMs<_autoNextMs){
         if(!strcmp(_autoStage,"neighbor-response-pending") ||
            !strcmp(_autoStage,"radio-measurement-pending") || !strcmp(_autoStage,"btm-pending"))
@@ -5618,12 +5691,23 @@ void RTW88IEEE80211::autoRoamTick(uint64_t nowMs)
     // Avoid disruptive 8-second off-channel full scans while already strongly linked on 5 GHz.
     if(_targetBSS.channel > 14 && _rssi >= -65 && _rssi < 0) {
         _autoNextMs=nowMs+60000;
-        _autoStage="signal-strong-skip-scan";
+        _autoFullNext=false;_autoStage="signal-strong-skip-scan";
         roamTrace("auto-skip-scan-strong-5g");
         return;
     }
     _autoNextMs=nowMs+60000;
-    if(discoverRoamAPs(nowMs)!=kIOReturnSuccess){_autoStage="scan-rejected";return;}
+    _autoShort=false;
+    if(!_autoFullNext) {
+        _neighborPlan.build(_roaming,nowMs,_targetBSS.bssid,[&](unsigned channel,unsigned freq){
+            return roamChannelReason(channel,freq)==RTW88RoamSwitch::Ready;
+        });
+    }
+    const IOReturn scan=discoverRoamAPs(nowMs);
+    _neighborPlan.count=0; // Do not constrain manual discovery or radio measurements.
+    if(scan!=kIOReturnSuccess){_autoShort=false;_autoStage="scan-rejected";return;}
+    if(_autoShort)++_handoff.hintScans;
+    if(_autoFullNext)++_handoff.fullFallbacks;
+    _autoFullNext=false;
     _autoScanGeneration=_scanGeneration;_autoScanPending=true;++_autoScans;
     _autoStage="scanning";roamTrace("auto-discovery-start");
 }
@@ -5705,11 +5789,12 @@ IOReturn RTW88IEEE80211::requestRoam(const uint8_t *bssid,uint64_t nowMs)
     memcpy(_roamSwitch.oldAP,_targetBSS.bssid,6);memcpy(_roamSwitch.target,bssid,6);
     _roamSwitch.sae=_saeMode;
     if(_saeMode)memcpy(_roamSwitch.password,_password,sizeof(_roamSwitch.password));
-    else memcpy(_roamSwitch.pmk,_pmk,32);
+    else _roamSwitch.rememberPMK(_pmk,_macAddr,nowMs);
     memcpy(_roamSwitch.ssid,_targetBSS.ssid,33);
     __atomic_store_n(&_roamSwitchResult,1U,__ATOMIC_RELAXED);
     roamTrace("target-connect-start");
     _roamSwitchInternal=true;
+    _handoff.begin(roamMicros(),_roamSwitch.target,roamMicros(_handoff.lastTicks));
     doDisconnect();
     IOReturn ret=cmdConnect(_roamSwitch.ssid,_roamSwitch.sae?_roamSwitch.password:nullptr,
         _roamSwitch.sae?nullptr:_roamSwitch.pmk,_roamSwitch.target,false,_roamSwitch.sae);
@@ -5717,6 +5802,7 @@ IOReturn RTW88IEEE80211::requestRoam(const uint8_t *bssid,uint64_t nowMs)
     // An asynchronous handshake is still pending even when submission succeeds.
     if(ret!=kIOReturnSuccess)_roamSwitch.started=0;
     roamTrace("target-connect-submitted",uint32_t(ret));
+    if(_parent)_parent->scheduleBtmControl(ret==kIOReturnSuccess?100:5);
     return kIOReturnSuccess;
 }
 
@@ -5742,15 +5828,16 @@ void RTW88IEEE80211::roamSwitchTick(uint64_t nowMs)
     if(__atomic_load_n(&_authenticationWorkerActive,__ATOMIC_ACQUIRE))return;
     cancelAuthentication();
     _roamSwitchInternal=true;doDisconnect();
-    if(_roamSwitch.phase==1){
+    if(_roamSwitch.phase==1 && (_roamSwitch.sae || _roamSwitch.reusable(_macAddr,nowMs))){
         roamTrace("fallback-connect-start",uint32_t(_deauthReason));
+        _handoff.fallback(_roamSwitch.oldAP);
         _roamSwitch.phase=2;_roamSwitch.started=nowMs;
         __atomic_store_n(&_roamSwitchResult,2U,__ATOMIC_RELAXED);
         IOReturn ret=cmdConnect(_roamSwitch.ssid,_roamSwitch.sae?_roamSwitch.password:nullptr,
             _roamSwitch.sae?nullptr:_roamSwitch.pmk,_roamSwitch.oldAP,false,_roamSwitch.sae);
         roamTrace("fallback-connect-submitted",uint32_t(ret));
-        if(ret!=kIOReturnSuccess){_roamSwitch.clear();__atomic_store_n(&_roamSwitchResult,5U,__ATOMIC_RELAXED);}
-    }else{roamTrace("switch-and-fallback-failed");_roamSwitch.clear();__atomic_store_n(&_roamSwitchResult,5U,__ATOMIC_RELAXED);}
+        if(ret!=kIOReturnSuccess){_handoff.stop();_roamSwitch.clear();__atomic_store_n(&_roamSwitchResult,5U,__ATOMIC_RELAXED);}
+    }else{roamTrace("switch-and-fallback-failed");_handoff.stop();_roamSwitch.clear();__atomic_store_n(&_roamSwitchResult,5U,__ATOMIC_RELAXED);}
     _roamSwitchInternal=false;
 }
 
@@ -7094,6 +7181,7 @@ void RTW88IEEE80211::wpa3Eapol(const uint8_t *data,uint32_t n)
         // scanDone can restore home/PS and release the roam-scan latch.
         if(!wasReady || wasPending || _state==RTW88_STATE_HANDSHAKING) {
             _associatedVisible=true;_state=RTW88_STATE_CONNECTED;_timer->cancelTimeout();
+            roamPortReady();
             if(_parent)_parent->setLinkStatus(kIONetworkLinkActive|kIONetworkLinkValid);
         }
         if(!wasReady){if(_delegate)_delegate->rtw88Event(kRTW88EventHandshakeDone,nullptr);startTxAggregation();}
