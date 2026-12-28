@@ -133,8 +133,9 @@ When [reporting a problem](https://github.com/JoMei9019-real/AirPort-RTW/issues)
 include your Wi-Fi card, macOS version, loaded build, and steps to reproduce it.
 Logs help; remove private information before sharing them.
 
-Developers can use the [build guide](docs/BUILDING.md). Development continues
-on `1.0.0-beta`; use a published release for normal installation.
+Developers can use the [build guide](docs/BUILDING.md). Development of 1.3.2
+continues on `1.3.2-beta`. The `1.0.0-beta` branch now tracks 1.4.0.
+Use a published release for normal installation.
 
 AirPort-RTW builds on Feixiao's rtw88 macOS port and native IO80211 work from
 the RTL88WiFi / AirPort_RTW88 projects. See [NOTICE.md](NOTICE.md) and the
