@@ -24,7 +24,7 @@ rx = (root / 'src/compat/rtw88_rx.c').read_text()
 assert not re.search(r'IOLog\([^;]*ssid=%s', backend), 'Plaintext ssid=%s leaked in IOLog'
 assert 'chip == &rtw8822c_hw_spec' in backend
 assert 'chip == &rtw8822b_hw_spec' in backend
-assert 'setProperty("DriverBuild", "1.4.0-beta.1")' in controller
+assert 'setProperty("DriverBuild", "1.3.2-beta.1")' in controller
 assert 'auto-skip-scan-strong-5g' in backend
 assert 'strong-5g-reject-2g' in backend
 assert '_awdlReceiveMode && _awdlChannel && !_awdlHopsDisabled' in backend
@@ -60,7 +60,7 @@ assert 'if (channels[i].vht80)' in hw_sup and 'APPLE80211_C_FLAG_80MHZ' in hw_su
 # and real txProbeRequest / txDirectedProbeRequest framing.
 code = r'''
 #include "RTW88Enterprise.hpp"
-#include "RTW88RoamSwitch.hpp"
+#include "RTW88WPA3.hpp"
 #include "RTW88AssocWire.hpp"
 #include "RTW88Roaming.hpp"
 #include <cassert>
@@ -100,9 +100,6 @@ struct Parent{
 };
 enum {kIONetworkLinkValid=1};
 struct RTW88IEEE80211{
- bool _ftEnabled=true;RTW88Personal::Selection _personal;RTW88FT::State _ft;
- RTW88RoamSwitch::Transaction _roamSwitch;
- uint32_t _deferredMenu=0,_ftAttempts=0;
  struct {bool scanOwned=false;unsigned scanMode=0,index=0;struct{struct{uint8_t ssidLength=0,ssid[32]={};}entries[1];}requests;} _rm;
  RTW88State _state=RTW88_STATE_IDLE,_scanReturnState=RTW88_STATE_IDLE;
  bool _powered=true,_hiddenProbeAttempted=false,_roamSwitchInternal=false;
@@ -138,7 +135,7 @@ struct RTW88IEEE80211{
   txFrames.emplace_back(frame,frame+len);return true;
  }
  IOReturn cmdConnect(const char*,const char*,const uint8_t*,const uint8_t*,bool,bool=false,
-                     const RTW88AssocWire::StationAddress & = {},uint32_t = 0);
+                     const RTW88AssocWire::StationAddress & = {});
  bool txProbeRequest();
  bool txDirectedProbeRequest(const char*,uint8_t);
 };
@@ -146,7 +143,7 @@ struct RTW88IEEE80211{
     + method(backend, 'bool RTW88IEEE80211::txProbeRequest(') \
     + method(backend, 'bool RTW88IEEE80211::txDirectedProbeRequest(') + r'''
 int main(){
- const uint8_t saeRsn[]={48,26,1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,8,192,0,0,0,0,15,172,6};
+ const uint8_t saeRsn[]={48,30,1,0,0,15,172,4,1,0,0,15,172,4,2,0,0,15,172,2,0,15,172,8,128,0,0,0,0,15,172,6};
  // 1. Hidden WPA3-SAE network absent from cache -> one-shot directed scan preserves SAE & private MAC.
  {
   RTW88IEEE80211 b;b.ops.tx=[](void*,void*,void*){return 0;};b.hw.ops=&b.ops;

@@ -1,8 +1,8 @@
-name: AirPortRTW 1.4.0 Beta 1 build
+name: AirPortRTW 1.3.2 Beta 1 build
 
 on:
   push:
-    branches: [1.0.0-beta]
+    branches: [1.3.2-beta]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -45,8 +45,8 @@ jobs:
           from pathlib import Path
           bundle = Path('build/out/AirPortRTW.kext')
           info = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
-          assert info['CFBundleVersion'] == info['CFBundleShortVersionString'] == '1.4.0'
-          assert info['CFBundleGetInfoString'] == 'AirPortRTW 1.4.0 Beta 1'
+          assert info['CFBundleVersion'] == info['CFBundleShortVersionString'] == '1.3.2'
+          assert info['CFBundleGetInfoString'] == 'AirPortRTW 1.3.2 Beta 1'
           assert 'com.apple.iokit.IO80211FamilyLegacy' in info['OSBundleLibraries']
           personality = info['IOKitPersonalities']['AirPortRTW_8821CE']
           assert all(personality[key] is True for key in ['RoamingAssistEnabled', 'RoamingSwitchEnabled', 'RoamingAutoEnabled'])
@@ -57,9 +57,9 @@ jobs:
           defined = subprocess.check_output(['nm', binary], text=True)
           assert '_rtw_sae_begin' in defined and '_rtw8814a_hw_spec' in defined
           strings = subprocess.check_output(['strings', binary], text=True)
-          assert '1.4.0' in strings.splitlines()
-          assert '1.4.0-beta.1' in strings.splitlines()
-          for name in ['STA_WPA2_AKM', 'STA_TRANSITION_POLICY', 'ROAM_FT_SUCCESS', '-rtwnoft', 'rtwcc', 'REGD_ALPHA2', 'CHAN_WIDTH_MHZ', 'COEX_BT_LINK', 'CONNECTED_DIRECTED_SCANS', 'auto-skip-scan-strong-5g', 'strong-5g-reject-2g', '-rtwnoautoroam', '-rtwsaeswccmp', '-rtwswscan', '-rtwnoawdlhop', 'btm-response-acked', 'ROAM_K_BEACON_ADVERTISED', 'TX_STALL_RECOVERIES', 'TX_QUEUE_CAPACITY_TARGET', 'TX_QUEUE_CAPACITY_FAILURES', 'TX_QUEUE_PEAK', 'TX_START_CALLS', 'TX_GATE_DEPTH_CHECKS', 'RX_REORDER_MAX_WAIT_MS', 'DMA_RX_BYTES_SAVED', 'TX_BATCH_DEFERRED_FRAMES', 'DMA_BOUNCE_POOL_HITS', 'DMA_BOUNCE_POOL_MISSES', 'AWDL_POWER_SUSPENDED', 'RX_DEFER_MODE', 'RX_QOS_HT_CONTROL_FRAMES', 'STA_LINK_EVENT_TLV_BYTES', 'rtw8814a_fw.bin']:
+          assert '1.3.2' in strings.splitlines()
+          assert '1.3.2-beta.1' in strings.splitlines()
+          for name in ['rtwcc', 'REGD_ALPHA2', 'CHAN_WIDTH_MHZ', 'COEX_BT_LINK', 'CONNECTED_DIRECTED_SCANS', 'auto-skip-scan-strong-5g', 'strong-5g-reject-2g', '-rtwnoautoroam', '-rtwsaeswccmp', '-rtwswscan', '-rtwnoawdlhop', 'btm-response-acked', 'ROAM_K_BEACON_ADVERTISED', 'TX_STALL_RECOVERIES', 'TX_QUEUE_CAPACITY_TARGET', 'TX_QUEUE_CAPACITY_FAILURES', 'TX_QUEUE_PEAK', 'TX_START_CALLS', 'TX_GATE_DEPTH_CHECKS', 'RX_REORDER_MAX_WAIT_MS', 'DMA_RX_BYTES_SAVED', 'TX_BATCH_DEFERRED_FRAMES', 'DMA_BOUNCE_POOL_HITS', 'DMA_BOUNCE_POOL_MISSES', 'AWDL_POWER_SUSPENDED', 'RX_DEFER_MODE', 'RX_QOS_HT_CONTROL_FRAMES', 'STA_LINK_EVENT_TLV_BYTES', 'rtw8814a_fw.bin']:
               assert name in strings, name
           assembly = subprocess.check_output(['xcrun', 'otool', '-tvV', 'build/airport/RTW88WPA3Crypto.o'], text=True)
           assert not re.search(r'%(?:xmm|ymm|zmm)[0-9]+', assembly)
@@ -71,8 +71,8 @@ jobs:
         run: python3 scripts/package-release.py
       - uses: actions/upload-artifact@v4
         with:
-          name: AirPortRTW-1.4.0-beta.1
+          name: AirPortRTW-1.3.2-beta.1
           path: |
-            build/AirPortRTW-1.4.0-beta.1.zip
-            build/AirPortRTW-1.4.0-beta.1.zip.sha256
+            build/AirPortRTW-1.3.2-beta.1.zip
+            build/AirPortRTW-1.3.2-beta.1.zip.sha256
           if-no-files-found: error

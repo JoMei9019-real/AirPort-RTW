@@ -37,7 +37,7 @@ assert 'key->key_cipher_type == RTW88Enterprise::AppleMsk' in controller
 assert 'RTW88Enterprise::auth(' in controller
 pre = r'''
 #include "RTW88Enterprise.hpp"
-#include "RTW88RoamSwitch.hpp"
+#include "RTW88WPA3.hpp"
 #include "RTW88Lifecycle.hpp"
 #include <cassert>
 #include <cerrno>
@@ -85,7 +85,7 @@ struct RTW88IEEE80211 {
  void recordTxEvent(unsigned i){++_queueTrace.events[i];}
  bool staTxBlockedByScan()const{return _state==RTW88_STATE_SCANNING&&_scanReturnState==RTW88_STATE_CONNECTED&&_manualScanChannelCount&&!_manualScanOnHomeChannel;}
  uint32_t _roamDataRx=0;void roamTrace(const char*,uint32_t=0){}
- RTW88Personal::Selection _personal;RTW88FT::State _ft;bool _saeMode=false;RTW88WPA3::Session _sae;void clearWPA3(){}void wpa3Eapol(const uint8_t*,uint32_t){}
+ bool _saeMode=false;struct {bool authorized=false;} _sae;void clearWPA3(){}void wpa3Eapol(const uint8_t*,uint32_t){}
  bool _powered=true,_associatedVisible=true,_enterprise=true,_enterpriseAuthorized=false;
  bool _externalSupplicant=true,_wpa2=true,_externalPTKInstalled=false,_externalGTKInstalled=false;
  bool _pmkProvided=false,_internalEapolTx=false,_rxCcmpIvSkipLogged=false,_snonceValid=false;
@@ -101,7 +101,7 @@ struct RTW88IEEE80211 {
  ieee80211_key_conf *_ptkConf=nullptr,*_gtkConf=nullptr;
  uint8_t _pmk[32]={},_password[64]={},_ptk[64]={},_gtk[32]={},_ccmpTxPn[8]={};
  uint8_t _anonce[32]={},_snonce[32]={},_replayCtr[8]={},_installedM3ReplayCtr[8]={};
- struct {char ssid[33]="test";uint8_t ssid_len=4;uint8_t bssid[6]={2,3,4,5,6,7};uint32_t group_cipher=0x000fac04;} _targetBSS;
+ struct {uint8_t bssid[6]={2,3,4,5,6,7};uint32_t group_cipher=0x000fac04;} _targetBSS;
  bool authenticationCancelled(){return cancelled;}
  __READY__
  bool installKey(ieee80211_key_conf **p,bool,uint8_t idx,uint32_t,const uint8_t*k,uint8_t n){
@@ -288,6 +288,5 @@ int main(){
 '''
 with tempfile.TemporaryDirectory() as td:
     p=Path(td);(p/'test.cpp').write_text(pre.replace('__READY__',ready)+methods+tests)
-    subprocess.run([os.environ.get('CC','cc'),'-fsanitize=address,undefined','-c',str(root/'experimental/wpa3/rtw80211/sae/rtw_sae_crypto.c'),'-o',str(p/'crypto.o')],check=True)
-    subprocess.run([os.environ.get('CXX','c++'),'-std=c++17','-g','-O1','-fno-omit-frame-pointer','-fsanitize=address,undefined','-I'+str(root/'src/kext'),str(p/'test.cpp'),str(p/'crypto.o'),'-o',str(p/'test')],check=True)
+    subprocess.run([os.environ.get('CXX','c++'),'-std=c++17','-g','-O1','-fno-omit-frame-pointer','-fsanitize=address,undefined','-I'+str(root/'src/kext'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
     subprocess.run([str(p/'test')],check=True,env={**os.environ,"ASAN_OPTIONS":"detect_leaks=0"})

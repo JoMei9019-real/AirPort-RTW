@@ -1,15 +1,9 @@
-# AirPort-RTW 1.4.0 Beta 1
+# AirPort-RTW 1.3.2 Beta 1
 
 A Wi-Fi driver for supported Realtek PCIe cards on x86_64 Hackintosh systems.
 It works with the normal macOS Wi-Fi menu.
 
-**Test build for WPA2-Personal and experimental 802.11r Fast Transition.**
-On a mixed WPA2/WPA3 access point this beta deliberately uses **WPA2 only**,
-including after reconnecting. This gives up SAE protection on those connections.
-Use a WPA3-only access point if you need SAE. Pure WPA3 continues to use SAE and PMF.
-See the [roaming test guide](docs/ROAMING.md) for counters and limitations.
-
-The 1.3.2 Beta 1 changes to queueing, roaming and channel selection remain in place.
+**Test build for transmit queue behavior, 5 GHz roaming and channel selection.**
 The changes adapt [AbyanDimas’s HP 14s work](https://github.com/AbyanDimas/AirPort-RTW/commit/fb72eaf6f39566c9af55cd6915d1bc8bcfd9291a)
 for this branch. Performance on the RTL8821CE still needs hardware testing.
 A larger queue can raise latency during uploads. Compare both ping and
@@ -27,19 +21,18 @@ Enhanced Open (OWE) is recognized but remains unsupported.
 
 - Connect to Wi-Fi through macOS, without a separate connection app.
 - Use Private Wi-Fi Address in macOS Wi-Fi settings on supported setups.
-- Use WPA2-Personal with CCMP, including PSK, PSK-SHA256 and FT-PSK.
-  Required protected management frames (PMF) use BIP-CMAC-128.
-- Use WPA3-Personal on WPA3-only access points. Roaming between compatible
-  WPA3-only access points uses a fresh SAE exchange.
+- Use **WPA3-Personal with PMF**, including on compatible WPA2/WPA3 transition
+  networks. Hardware pairwise encryption improves WPA3 speed and CPU use.
+- Switch between compatible WPA3 access points while keeping WPA3 security.
 - Automatically switch between compatible access points on the same network.
   This is useful when moving around a home with several access points or repeaters.
 - Prefer 5 GHz when its signal is strong enough, and use 2.4 GHz when needed.
 - Use supported **802.11k and 802.11v** features to find nearby access points
   and consider switch suggestions from the router.
 
-Roaming can interrupt traffic. Fast Transition requires compatible FT-PSK
-access points in one mobility domain. Over-the-air FT needs hardware testing.
-The driver also retains ordinary roaming and experimental 802.11k/v support.
+Roaming can briefly interrupt traffic. **802.11r Fast Transition is not
+implemented.** Some 802.11k/v functions are experimental and still need testing
+with more routers. A router showing “11k” or “11v” does not confirm every feature.
 
 ## Supported hardware
 
@@ -56,7 +49,7 @@ guarantee compatibility with every laptop or EFI configuration.
 ## Install or update
 
 1. Back up your working EFI folder and keep a way to restore it.
-2. For this beta, extract **AirPortRTW-1.4.0-beta.1.zip** from the build artifacts.
+2. For this beta, extract **AirPortRTW-1.3.2-beta.1.zip** from the build artifacts.
    Keep a bootable backup of the working EFI before changing the kext.
    The ZIP contains the kext and `BOOT-ARGS.txt`. Guides are available online.
    The “Source code” downloads do not contain a ready-to-use driver.
@@ -76,7 +69,7 @@ To check which build is loaded, run this in Terminal:
 ioreg -r -c AirPortRTW -l | grep DriverBuild
 ```
 
-For this beta, the result should show `1.4.0-beta.1`.
+For this beta, the result should show `1.3.2-beta.1`.
 
 ## Bluetooth on macOS Tahoe 26.7.5
 
@@ -110,12 +103,13 @@ Automatic roaming is enabled by default. To turn it off, add
 **`-rtwnoautoroam`** to **NVRAM → Add → 7C436110-AB2A-4BBB-A880-FE41995C9F82 → boot-args**
 in your OpenCore `config.plist`, keeping your existing arguments, then restart.
 Remove this argument and restart to enable automatic roaming again.
-All six supported driver arguments are listed in [BOOT-ARGS.txt](docs/BOOT-ARGS.txt).
+All five supported driver arguments are listed in [BOOT-ARGS.txt](docs/BOOT-ARGS.txt).
 
 ## Known limitations
 
-- This beta never selects SAE on a mixed access point. FT over the distribution
-  system, FT-SAE and FT-Enterprise are outside this build.
+- On some starts, a transition network may connect using **WPA2 first**.
+  Disconnecting and reconnecting has selected WPA3 in the reported case.
+  Other starts used WPA3 directly; the cause remains under investigation.
 - Some WPA3 attempts may receive an SAE rejection before a later attempt
   succeeds. A WPA3 guest network also failed to obtain an IP address in one
   setup. These separate issues remain open.
@@ -139,8 +133,9 @@ When [reporting a problem](https://github.com/JoMei9019-real/AirPort-RTW/issues)
 include your Wi-Fi card, macOS version, loaded build, and steps to reproduce it.
 Logs help; remove private information before sharing them.
 
-Developers can use the [build guide](docs/BUILDING.md). Development continues
-on `1.0.0-beta`; use a published release for normal installation.
+Developers can use the [build guide](docs/BUILDING.md). Development of 1.3.2
+continues on `1.3.2-beta`. The `1.0.0-beta` branch now tracks 1.4.0.
+Use a published release for normal installation.
 
 AirPort-RTW builds on Feixiao's rtw88 macOS port and native IO80211 work from
 the RTL88WiFi / AirPort_RTW88 projects. See [NOTICE.md](NOTICE.md) and the

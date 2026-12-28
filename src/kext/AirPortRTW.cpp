@@ -153,8 +153,8 @@ bool AirPortRTW::start(IOService *provider)
     setProperty("STA_V19_DARWIN_ENOTSUP_FIX", kOSBooleanTrue);
     setProperty("STA_V20_POWERSAVE_PREFLIGHT_FIX", kOSBooleanTrue);
     IOLog("AirPortRTW: start\n");
-    setProperty("DriverBuild", "1.4.0-beta.1");
-    setProperty("AUTH_CAPS_SUMMARY", "open,wpa2-psk,wpa2-psk-mixed,wpa2-psk-sha256,ft-psk,wpa2-enterprise,wpa2-ent-mfpc,wpa3-sae,wpa3-sae-h2e,wpa3-transition,pmf-bip");
+    setProperty("DriverBuild", "1.3.2-beta.1");
+    setProperty("AUTH_CAPS_SUMMARY", "open,wpa2-psk,wpa2-psk-mixed,wpa2-enterprise,wpa2-ent-mfpc,wpa3-sae,wpa3-sae-h2e,wpa3-transition,pmf-bip");
     setProperty("RX_DEFER_MODE", "controller-workloop");
     _pciDev = OSDynamicCast(IOPCIDevice, provider);
     if (!_pciDev) {
@@ -248,11 +248,7 @@ bool AirPortRTW::start(IOService *provider)
     _ieee80211->setRoamingAssistEnabled(roamingEnabled);
     setProperty("ROAM_ASSIST_ENABLED", roamingEnabled ? kOSBooleanTrue : kOSBooleanFalse);
     setProperty("ROAM_V_MODE", "reject-only");
-    int noFT=0;
-    const bool ftEnabled=roamingEnabled && !PE_parse_boot_argn("-rtwnoft",&noFT,sizeof(noFT));
-    _ieee80211->enableFT(ftEnabled);
-    setProperty("ROAM_R_FT_ENABLED", ftEnabled?kOSBooleanTrue:kOSBooleanFalse);
-    setProperty("STA_TRANSITION_POLICY", RTW88Personal::TestWPA2?"wpa2-only":"sae");
+    setProperty("ROAM_R_FT_ENABLED", kOSBooleanFalse);
     OSBoolean *switching=OSDynamicCast(OSBoolean,getProperty("RoamingSwitchEnabled"));
     const bool switchEnabled=switching && switching->isTrue();
     _ieee80211->setRoamSwitchEnabled(switchEnabled);
@@ -266,7 +262,7 @@ bool AirPortRTW::start(IOService *provider)
     setProperty("ROAM_AUTO_DISABLED_BY_BOOT_ARG",autoDisabled?kOSBooleanTrue:kOSBooleanFalse);
     int noAWDLHop=0;
     const bool noHopBootArg = PE_parse_boot_argn("-rtwnoawdlhop",&noAWDLHop,sizeof(noAWDLHop));
-    // The 1.4.0-beta.1 line keeps AWDL on the current radio channel by default.
+    // The 1.3.2-beta.1 line keeps AWDL on the current radio channel by default.
     _ieee80211->setAWDLHopsDisabled(true);
     setProperty("AWDL_HOPS_DISABLED_BY_BOOT_ARG",noHopBootArg?kOSBooleanTrue:kOSBooleanFalse);
     setProperty("ROAM_SWITCH_ENABLED",switchEnabled?kOSBooleanTrue:kOSBooleanFalse);
@@ -350,7 +346,7 @@ bool AirPortRTW::start(IOService *provider)
     if(_btmTimer && _workLoop->addEventSource(_btmTimer)!=kIOReturnSuccess) {
         _btmTimer->release();_btmTimer=nullptr;
     }
-    IOLog("AirPortRTW: 1.4.0-beta.1 WPA2-Personal\n");
+    IOLog("AirPortRTW: 1.3.2-beta.1 WPA3-Personal\n");
     IOLog("AirPortRTW: device started successfully\n");
     return true;
 }
@@ -549,12 +545,6 @@ void AirPortRTW::btmTimerFired(OSObject *owner,IOTimerEventSource *timer)
 void AirPortRTW::publishRoamDiagnostics()
 {
     if(_ieee80211) {
-        setProperty("STA_WPA2_AKM",uint64_t(_ieee80211->personalAKM()),32);
-        setProperty("STA_WPA2_MIXED",_ieee80211->personalMixed()?kOSBooleanTrue:kOSBooleanFalse);
-        setProperty("STA_WPA2_PMF",_ieee80211->personalPMF()?kOSBooleanTrue:kOSBooleanFalse);
-        setProperty("ROAM_FT_ATTEMPTS",uint64_t(_ieee80211->ftAttempts()),32);
-        setProperty("ROAM_FT_SUCCESS",uint64_t(_ieee80211->ftSuccess()),32);
-        setProperty("ROAM_FT_FALLBACKS",uint64_t(_ieee80211->ftFallbacks()),32);
         setProperty("WPA3Stage",uint64_t(_ieee80211->saeStage()),32);
         setProperty("WPA3Error",uint64_t(_ieee80211->saeError()),32);
         setProperty("WPA3Active",_ieee80211->saeActive()?kOSBooleanTrue:kOSBooleanFalse);
@@ -2911,7 +2901,7 @@ __attribute__((__noinline__)) SInt32 AirPortRTW::handleNativeRequest(
         if (request_number == APPLE80211_IOC_DRIVER_VERSION) {
             char label[sizeof(d->string)] = {};
             strlcpy(label, chip, sizeof(label));
-            strlcat(label, " (AirPortRTW 1.4.0-beta.1)", sizeof(label));
+            strlcat(label, " (AirPortRTW 1.3.2-beta.1)", sizeof(label));
             d->string_len = (uint16_t)strlcpy(d->string, label, sizeof(d->string));
         } else {
             d->string_len = (uint16_t)strlcpy(d->string, chip, sizeof(d->string));
@@ -3425,10 +3415,6 @@ IOReturn AirPortRTW::handleAUTH_TYPE(bool set, struct apple80211_authtype_data *
         d->version = APPLE80211_VERSION;
         d->authtype_lower = _authLower;
         d->authtype_upper = _authUpper;
-        if(_ieee80211 && _ieee80211->associatedVisible()){
-            if(_ieee80211->personalAKM())d->authtype_upper=8;
-            else if(_ieee80211->saeActive())d->authtype_upper=4096;
-        }
     }
     return kIOReturnSuccess;
 }
@@ -3469,9 +3455,7 @@ IOReturn AirPortRTW::handleASSOCIATE(struct apple80211_assoc_data *d,
         memcpy(request.ssid,d->ad_ssid,request.ssidLength);memcpy(request.bssid,d->ad_bssid.octet,6);memcpy(request.key,d->ad_key.key,request.keyLength);
         IOReturn ret=handleMenuSAE(request);RTW88AssocWire::wipe(&request,sizeof(request));return ret;
     }
-    const bool mixedPMK=RTW88Personal::TestWPA2 && d->ad_auth_upper==(4096|8) &&
-        d->ad_key.key_len==32 && (d->ad_key.key_cipher_type==6 || d->ad_key.key_cipher_type==7);
-    if((d->ad_auth_upper & 4096) && !mixedPMK) {
+    if(d->ad_auth_upper & 4096) {
         setProperty("WPA3_MENU_STATUS","password-not-delivered");
         return kIOReturnUnsupported; // Never treat a PMK as an SAE password.
     }
@@ -3482,7 +3466,7 @@ IOReturn AirPortRTW::handleASSOCIATE(struct apple80211_assoc_data *d,
         setProperty("WPA3_LEGACY_PSK_JOIN_IGNORED",kOSBooleanTrue);
         return kIOReturnSuccess;
     }
-    if(!RTW88Personal::TestWPA2 && (d->ad_auth_upper&8) && _ieee80211->bssOffersSAE(ssid,bssid)) {
+    if((d->ad_auth_upper&8) && _ieee80211->bssOffersSAE(ssid,bssid)) {
         setProperty("WPA3_MENU_STATUS","pmk-only-transition-refused");
         return kIOReturnUnsupported; // Transition mode must not silently downgrade.
     }
@@ -3519,7 +3503,7 @@ IOReturn AirPortRTW::handleASSOCIATE(struct apple80211_assoc_data *d,
     }
 
     _authLower = d->ad_auth_lower;
-    _authUpper = auth==RTW88Enterprise::Auth::Personal?8:d->ad_auth_upper;
+    _authUpper = d->ad_auth_upper;
     _ieee80211->clearAssocRsnIE();
     if (secure) {
         /* Ventura's legacy struct names the 16-bit RSN length slot `pad`.
@@ -4662,7 +4646,7 @@ IOReturn AirPortRTW::handleMenuSAE(const RTW88AssocWire::Personal &request)
     if(strlen(c.ssid)!=request.ssidLength || strlen(c.password)!=request.keyLength)return kIOReturnUnsupported;
     const uint8_t zero[6]={};const uint8_t*bssid=memcmp(c.bssid,zero,6)?c.bssid:nullptr;
     if(bssid && !RTW88Roaming::unicast(bssid))return kIOReturnBadArgument;
-    const bool sae=!_ieee80211->preferPSK(c.ssid,bssid,request.upper);
+    const bool sae=(request.upper&4096) || !_ieee80211->bssOffersPSKOnly(c.ssid,bssid);
     if(!sae && request.keyLength<8)return kIOReturnBadArgument;
     if ((sae ? _ieee80211->matchesSAEJoin(c.ssid,c.password,bssid) :
                _ieee80211->matchesPSKPasswordJoin(c.ssid,c.password,bssid)) &&
@@ -4676,10 +4660,10 @@ IOReturn AirPortRTW::handleMenuSAE(const RTW88AssocWire::Personal &request)
     setProperty("STA_PERSONAL_PASSWORD_MODE",sae?"sae":"wpa2-psk");
     IOLog("AirPortRTW: personal password join mode=%s host_auth=0x%x raw_state=%u\n",
           sae?"sae":"wpa2-psk",request.upper,unsigned(_ieee80211->rawState()));
-    if(sae)ret=_ieee80211->cmdConnectSAE(c.ssid,c.password,bssid,request.station,request.upper);
+    if(sae)ret=_ieee80211->cmdConnectSAE(c.ssid,c.password,bssid,request.station);
     else {
         _ieee80211->clearAssocRsnIE();
-        ret=_ieee80211->cmdConnect(c.ssid,c.password,nullptr,bssid,false,false,request.station,request.upper);
+        ret=_ieee80211->cmdConnect(c.ssid,c.password,nullptr,bssid,false,false,request.station);
     }
     setProperty("WPA3_MENU_STATUS",ret==kIOReturnSuccess?
         (sae?"sae-request-accepted":"psk-request-accepted"):

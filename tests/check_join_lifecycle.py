@@ -54,11 +54,11 @@ struct RTW88IEEE80211{
  void doDisconnect(){assert(!workerActive);++disconnects;clearKeys();releaseSta();_state=0;_associatedVisible=false;_scanReturnState=0;}
  IOReturn cmdGetState(RTW88StateResult*r){r->state=_associatedVisible?5:_state;return 0;}
  IOReturn cmdDisconnect();
- bool preferPSK(const char*,const uint8_t*,uint32_t){return false;}
+ bool bssOffersPSKOnly(const char*,const uint8_t*){return false;}
  bool matchesPSKPasswordJoin(const char*,const char*,const uint8_t*){return false;}
  IOReturn cmdConnect(const char*,const char*,const uint8_t*,const uint8_t*,bool,bool,
-                     const RTW88AssocWire::StationAddress &,uint32_t){assert(false);return 0;}
- IOReturn cmdConnectSAE(const char*s,const char*p,const uint8_t*,const RTW88AssocWire::StationAddress &,uint32_t){
+                     const RTW88AssocWire::StationAddress &){assert(false);return 0;}
+ IOReturn cmdConnectSAE(const char*s,const char*p,const uint8_t*,const RTW88AssocWire::StationAddress &){
   ++starts;_state=2;_connectCancelled=false;_saeMode=true;strcpy(_targetBSS.ssid,s);strcpy(_password,p);return 0;}
 };
 struct AirPortRTW{

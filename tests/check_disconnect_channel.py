@@ -28,7 +28,7 @@ methods = ''.join(method(signature) for signature in (
     'bool RTW88IEEE80211::txMgmtFrame('))
 
 pre = r'''
-#include "RTW88RoamSwitch.hpp"
+#include "RTW88WPA3.hpp"
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -66,9 +66,6 @@ struct Parent{unsigned downs=0;void setLinkStatus(int);};
 struct Delegate{unsigned events=0;void rtw88Event(int,void*);};
 struct Timer{void cancelTimeout(){}};
 struct RTW88IEEE80211{
- bool _roamSwitchInternal=false,_ftEnabled=true;RTW88Personal::Selection _personal;RTW88FT::State _ft;
- RTW88RoamSwitch::Transaction _roamSwitch;
- uint32_t _deferredMenu=0,_ftAttempts=0;
  bool _powered=true,_associatedVisible=true,_awdlOffChannel=true,_disconnectVoluntary=false;
  bool _roamScanWorkerPending=false,_manualScanAbort=false,_saeMode=false,keys=true,worker=false,abortOK=true;
  unsigned _manualScanChannelCount=0,_awdlPreparedChannel=6,_deauthReason=0,_assocAID=7;

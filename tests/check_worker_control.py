@@ -65,7 +65,7 @@ struct RTW88IEEE80211{
  uint64_t _roamScanCompletedMs=0;unsigned _roamScanResult=0;
  Timer timer;Timer*_timer=&timer;void*_bssLock=nullptr;RTW88BSS*_bssList=nullptr;Hw*_hw=nullptr;void*_vif=nullptr;
  struct{uint8_t bssid[6]={};}_targetBSS;
- uint32_t _deferredMenu=0;bool _deferredConnectPending=false,_deferredPMKValid=false,_deferredBSSIDValid=false,_deferredExternalSupplicant=false,_deferredSAE=false,_hiddenProbeAttempted=false;
+ bool _deferredConnectPending=false,_deferredPMKValid=false,_deferredBSSIDValid=false,_deferredExternalSupplicant=false,_deferredSAE=false,_hiddenProbeAttempted=false;
  unsigned _scanDirectSsidCount=0;
  bool _scanDirectConnectedAllowed=false;
  char _deferredSSID[33]={},_deferredPassword[64]={};uint8_t _deferredPMK[32]={},_deferredBSSID[6]={};
@@ -84,7 +84,7 @@ struct RTW88IEEE80211{
  void clearAssocRsnIE(){}void restoreConnectedChannel(){}void txNullFunc(bool){}
  int setAWDLChannel(unsigned){return 0;}int setAWDLReceiveMode(bool){return 0;}
  int cmdConnect(const char*,const char*,const uint8_t*,const uint8_t*,bool,bool,
-                const RTW88AssocWire::StationAddress &,uint32_t){++starts;_state=2;return 0;}
+                const RTW88AssocWire::StationAddress &){++starts;_state=2;return 0;}
  void failJoin(const char*);void scanDone(bool,bool=false);void resumeDeferredJoin();bool abortActiveScan(bool);int cmdPowerOffGated();
 };
 '''

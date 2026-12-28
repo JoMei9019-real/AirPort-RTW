@@ -390,14 +390,13 @@ static void aes128_decrypt_block(const uint8_t key[16], const uint8_t in[16], ui
 static bool aes_unwrap_128(const uint8_t kek[16], const uint8_t *in,
                            uint16_t in_len, uint8_t *out, uint16_t *out_len)
 {
-    if (in_len < 24 || (in_len & 7))
+    if (in_len < 16 || (in_len & 7))
         return false;
 
     uint8_t a[8];
-    uint8_t r[48][8];
-    RTW88WPA3::ScopeWipe wipe{r,sizeof(r)};
+    uint8_t r[32][8];
     int n = in_len / 8 - 1;
-    if (n <= 0 || n > 48)
+    if (n <= 0 || n > 32)
         return false;
 
     memcpy(a, in, 8);
@@ -722,7 +721,6 @@ void RTW88IEEE80211::free()
 void RTW88IEEE80211::clearKeys()
 {
     _enterpriseM4.reset();
-    _personal={};_ft={};
     clearWPA3();
     resetRoamingState();
     if (_powered && _hw && _hw->ops && _hw->ops->set_key) {
@@ -1468,7 +1466,7 @@ void RTW88IEEE80211::processRxMgmt(struct sk_buff *skb)
     uint16_t stype = le16_to_cpu(fc) & 0x00f0;
 
     bool pmfVerified=false;
-    if ((_saeMode || _personal.pmf) && !wpa3Mgmt(skb,pmfVerified)) { kfree_skb(skb); return; }
+    if (_saeMode && !wpa3Mgmt(skb,pmfVerified)) { kfree_skb(skb); return; }
     switch (stype) {
     case 0x0080: /* beacon */
     case 0x0050: /* probe response */
@@ -1491,7 +1489,6 @@ void RTW88IEEE80211::processRxMgmt(struct sk_buff *skb)
         break;
 
     case 0x00B0: /* auth */
-        if (_ft.overAir) { receiveFTAuth(skb->data,skb->len); kfree_skb(skb); break; }
         if (_saeMode) { wpa3ReceiveAuth(skb->data,skb->len); kfree_skb(skb); break; }
         if (_state == RTW88_STATE_AUTHENTICATING && !authenticationCancelled()) {
             uint16_t status = 0;
@@ -1627,6 +1624,94 @@ void RTW88IEEE80211::processRxMgmt(struct sk_buff *skb)
     }
 }
 
+static uint32_t rtw88ReadSuite(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static void rtw88WriteSuite(uint8_t *p, uint32_t suite)
+{
+    p[0] = (uint8_t)(suite >> 24);
+    p[1] = (uint8_t)(suite >> 16);
+    p[2] = (uint8_t)(suite >> 8);
+    p[3] = (uint8_t)suite;
+}
+
+static bool rtw88RsnSelectCcmpPsk(const uint8_t *rsn, uint8_t len,
+                                  uint32_t *pairwise_cipher,
+                                  uint32_t *group_cipher)
+{
+    if (!rsn || len < 8) return false;
+    const uint8_t *p = rsn;
+    const uint8_t *end = rsn + len;
+
+    if ((size_t)(end - p) < 8)
+        return false;
+
+    if (p[0] != 1 || p[1] != 0) return false;
+    p += 2; /* RSN version 1 */
+    uint32_t group = rtw88ReadSuite(p);
+    p += 4;
+
+    if ((size_t)(end - p) < 2)
+        return false;
+    uint16_t pairwiseCount = (uint16_t)(p[0] | (p[1] << 8));
+    p += 2;
+    if (pairwiseCount > (size_t)(end - p) / 4)
+        return false;
+
+    bool hasCcmp = false;
+    for (uint16_t i = 0; i < pairwiseCount; i++, p += 4) {
+        if (rtw88ReadSuite(p) == WLAN_CIPHER_SUITE_CCMP)
+            hasCcmp = true;
+    }
+
+    if ((size_t)(end - p) < 2)
+        return false;
+    uint16_t akmCount = (uint16_t)(p[0] | (p[1] << 8));
+    p += 2;
+    if (akmCount > (size_t)(end - p) / 4)
+        return false;
+
+    bool hasPsk = false;
+    for (uint16_t i = 0; i < akmCount; i++, p += 4) {
+        if (rtw88ReadSuite(p) == 0x000FAC02) /* 00-0f-ac:2 PSK */
+            hasPsk = true;
+    }
+
+    if (!hasCcmp || !hasPsk)
+        return false;
+
+    if (group != WLAN_CIPHER_SUITE_CCMP &&
+        group != WLAN_CIPHER_SUITE_TKIP)
+        return false;
+
+    if (pairwise_cipher)
+        *pairwise_cipher = WLAN_CIPHER_SUITE_CCMP;
+    if (group_cipher)
+        *group_cipher = group;
+    return true;
+}
+
+static uint16_t rtw88BuildSelectedRsnIe(uint8_t *out, uint32_t group_cipher)
+{
+    if (group_cipher != WLAN_CIPHER_SUITE_TKIP)
+        group_cipher = WLAN_CIPHER_SUITE_CCMP;
+
+    uint8_t *p = out;
+    *p++ = WLAN_EID_RSN;
+    *p++ = 20;           /* body length */
+    *p++ = 1; *p++ = 0;  /* version */
+    rtw88WriteSuite(p, group_cipher); p += 4;
+    *p++ = 1; *p++ = 0;  /* one pairwise cipher */
+    rtw88WriteSuite(p, WLAN_CIPHER_SUITE_CCMP); p += 4;
+    *p++ = 1; *p++ = 0;  /* one AKM */
+    rtw88WriteSuite(p, 0x000FAC02); p += 4; /* PSK */
+    *p++ = 0; *p++ = 0;  /* RSN capabilities */
+    return (uint16_t)(p - out);
+}
+
 /* An SSID element that is empty or all-zero names no network (hidden AP). */
 static bool rtw88SsidIsBlank(const uint8_t *ssid, uint8_t len)
 {
@@ -1720,13 +1805,20 @@ void RTW88IEEE80211::processScanResult(struct sk_buff *skb)
             bss->channel = body[2];
         } else if (id == WLAN_EID_RSN) {
             securityIESeen = true;
-            RTW88Enterprise::Rsn rsn;
-            if(RTW88Enterprise::parse(body+2,len,rsn) && rsn.ccmp &&
-               (rsn.group==RTW88Enterprise::Ccmp || rsn.group==RTW88Enterprise::Tkip)){
-                bss->cipher=RTW88Enterprise::Ccmp;
-                bss->group_cipher=rsn.group;
-                bss->akm=rsn.psk?RTW88Enterprise::Psk:rsn.ftPsk?RTW88Enterprise::FtPsk:
-                    rsn.sae?RTW88Enterprise::Sae:rsn.dot1x?RTW88Enterprise::Dot1x:0;
+            uint32_t pairwise = 0;
+            uint32_t group = 0;
+            if (rtw88RsnSelectCcmpPsk(body + 2, len, &pairwise, &group)) {
+                bss->cipher = pairwise;
+                bss->group_cipher = group;
+                bss->akm = 0x000FAC02; /* PSK */
+            } else {
+                RTW88Enterprise::Rsn rsn;
+                if (RTW88Enterprise::parse(body + 2, len, rsn) && rsn.dot1x &&
+                    rsn.ccmp && rsn.group == RTW88Enterprise::Ccmp && !(rsn.caps & 0x40)) {
+                    bss->cipher = rsn.group;
+                    bss->group_cipher = rsn.group;
+                    bss->akm = RTW88Enterprise::Dot1x;
+                }
             }
         } else if (id == WLAN_EID_VENDOR_SPECIFIC &&
                    len >= 8 && body[2] == 0x00 && body[3] == 0x50 &&
@@ -2720,14 +2812,14 @@ void RTW88IEEE80211::resumeDeferredJoin()
         const bool pmkValid = _deferredPMKValid;
         const bool bssidValid = _deferredBSSIDValid;
         const bool externalSupplicant = _deferredExternalSupplicant;
-        const bool sae = _deferredSAE;const uint32_t menuUpper=_deferredMenu;
+        const bool sae = _deferredSAE;
         const auto station = _deferredStationAddress;
         clearDeferredJoin();
 
         IOReturn joinRet = cmdConnect(ssid, password[0] ? password : nullptr,
                                       pmkValid ? pmk : nullptr,
                                       bssidValid ? bssid : nullptr,
-                                      externalSupplicant, sae, station, menuUpper);
+                                      externalSupplicant, sae, station);
         IOLog("rtw88: deferred ASSOCIATE after scan ret=0x%x ssid_len=%u\n",
               joinRet, (unsigned)strnlen(ssid, 32));
         bzero(pmk, sizeof(pmk));
@@ -3056,7 +3148,7 @@ void RTW88IEEE80211::failJoin(const char *stage)
 
 IOReturn RTW88IEEE80211::cmdConnect(const char *ssid, const char *password, const uint8_t *pmk,
                                       const uint8_t *bssid, bool externalSupplicant, bool sae,
-                                      const RTW88AssocWire::StationAddress &station,uint32_t menuUpper)
+                                      const RTW88AssocWire::StationAddress &station)
 {
     // A diagnostic scan has no Apple scan transaction to defer a new join
     // into. Abort the short worker and let the caller retry once it is idle.
@@ -3083,7 +3175,7 @@ IOReturn RTW88IEEE80211::cmdConnect(const char *ssid, const char *password, cons
         if (bssid) memcpy(_deferredBSSID, bssid, sizeof(_deferredBSSID));
         else bzero(_deferredBSSID, sizeof(_deferredBSSID));
         _deferredExternalSupplicant = externalSupplicant;
-        _deferredSAE = sae; _deferredMenu=menuUpper;
+        _deferredSAE = sae;
         _deferredStationAddress = station;
         _deferredConnectPending = true;
 
@@ -3127,32 +3219,15 @@ IOReturn RTW88IEEE80211::cmdConnect(const char *ssid, const char *password, cons
     IOLockLock(_bssLock);
     RTW88BSS *target = nullptr;
     bool ssidSeenInCache = false;
-    const bool personal=!externalSupplicant && (pmk || (password && password[0]));
-    bool chosenSAE=sae;
-    RTW88Personal::Selection chosen;
-    unsigned best=0;
     const size_t wantedLen = strnlen(ssid, sizeof(_targetBSS.ssid));
     for (RTW88BSS *b = _bssList; b; b = b->next) {
         if (b->ssid_len == wantedLen &&
             memcmp(b->ssid, ssid, wantedLen) == 0 &&
             (!bssid || memcmp(b->bssid, bssid, 6) == 0)) {
             ssidSeenInCache = true;
-            if(!personal){target=b;break;}
-            const auto o=RTW88Personal::inspect(b->ies,b->ies_len,_ftEnabled);
-            // Re-evaluate only after the actual BSSID is known. A hidden or
-            // deferred join can have no usable RSNE at menu request time.
-            const bool canPSK=o.usePSK() && (!sae || (menuUpper &&
-                ((menuUpper&8) || o.selected.mixed)));
-            const bool canSAE=o.useSAE() && (sae || menuUpper) && password && !pmk;
-            if(!canPSK && !canSAE)continue;
-            if(canSAE){
-                RTW88WPA3::Profile candidate;
-                if(!RTW88WPA3::profile(b->ies,b->ies_len,candidate))continue;
-            }
-            const unsigned score=canPSK?(o.selected.mixed?3:1):2;
-            if(score<=best)continue;
-            best=score;target=b;chosenSAE=canSAE;
-            chosen=canPSK?o.selected:RTW88Personal::Selection{};
+            if(sae) {RTW88WPA3::Profile candidate;if(!RTW88WPA3::profile(b->ies,b->ies_len,candidate))continue;}
+            target = b;
+            break;
         }
     }
     if (!target) {
@@ -3171,7 +3246,7 @@ IOReturn RTW88IEEE80211::cmdConnect(const char *ssid, const char *password, cons
             if (bssid) memcpy(_deferredBSSID, bssid, sizeof(_deferredBSSID));
             else bzero(_deferredBSSID, sizeof(_deferredBSSID));
             _deferredExternalSupplicant = externalSupplicant;
-            _deferredSAE = sae; _deferredMenu=menuUpper;
+            _deferredSAE = sae;
             _deferredStationAddress = station;
             _deferredConnectPending = true;
             _hiddenProbeAttempted = true;
@@ -3194,15 +3269,24 @@ IOReturn RTW88IEEE80211::cmdConnect(const char *ssid, const char *password, cons
     _rssi = target->rssi < 0 && target->rssi >= -127 ? target->rssi : -100;
     IOLockUnlock(_bssLock);
 
-    sae=chosenSAE;
-    if(personal && !sae) {
-        const size_t n=password?strnlen(password,64):0;
-        if(!chosen.akm || (!pmk && (n<8 || n>63)))return kIOReturnBadArgument;
-        _targetBSS.cipher=RTW88Enterprise::Ccmp;
-        _targetBSS.group_cipher=chosen.group;
-        _targetBSS.akm=chosen.akm;
-        _assocRsnIELen=uint16_t(chosen.rsn(_assocRsnIE));
+    /* The reference IO80211 driver drives association from the Apple80211 AUTH/RSN request,
+     * not solely from security metadata recovered during scan.  Do the same:
+     * if Apple's association RSN IE selects CCMP-PSK, make that authoritative
+     * for this attempt.  This prevents a perfectly valid WPA2 network from
+     * being rejected just because our lightweight beacon parser missed or
+     * simplified its AKM/cipher list. */
+    if ((externalSupplicant || pmk || (password && password[0])) && _assocRsnIELen >= 4 &&
+        _assocRsnIE[0] == WLAN_EID_RSN &&
+        (uint16_t)(_assocRsnIE[1] + 2) <= _assocRsnIELen) {
+        uint32_t pairwise = 0, group = 0;
+        if (rtw88RsnSelectCcmpPsk(_assocRsnIE + 2, _assocRsnIE[1],
+                                  &pairwise, &group)) {
+            _targetBSS.cipher = pairwise;
+            _targetBSS.group_cipher = group;
+            _targetBSS.akm = 0x000FAC02;
+        }
     }
+
     if (enterprise) {
         _targetBSS.cipher = WLAN_CIPHER_SUITE_CCMP;
         // selectedDot1x already validated the complete RSN element.
@@ -3228,14 +3312,6 @@ IOReturn RTW88IEEE80211::cmdConnect(const char *ssid, const char *password, cons
         const IOReturn result = _parent->prepareJoinStationAddress(station);
         if (result != kIOReturnSuccess)
             return result;
-    }
-    _personal=chosen;
-    if(_roamSwitchInternal && _roamSwitch.phase==1 && _roamSwitch.origin.matches(chosen) &&
-       !memcmp(_roamSwitch.target,_targetBSS.bssid,6)){
-        _ft.origin=_roamSwitch.origin;
-        memcpy(_ft.previous,_roamSwitch.oldAP,6);
-        _ft.overAir=true;_ft.pmf=chosen.pmf;
-        ++_ftAttempts;
     }
     _saeMode = sae;
     _authAttempts = 0;
@@ -3271,11 +3347,7 @@ bool RTW88IEEE80211::cachedJoinTargetReady(const char *ssid,const uint8_t *bssid
         if(b->ssid_len!=length || memcmp(b->ssid,ssid,length) || memcmp(b->bssid,bssid,6) ||
            !b->observedMs || now<b->observedMs || now-b->observedMs>15000 ||
            uint32_t(_scanGeneration-b->last_seen_scan)>1)continue;
-        if(sae){
-            const auto o=RTW88Personal::inspect(b->ies,b->ies_len,_ftEnabled);
-            RTW88WPA3::Profile profile;
-            if(!o.useSAE() || !RTW88WPA3::profile(b->ies,b->ies_len,profile))continue;
-        }
+        if(sae){RTW88WPA3::Profile profile;if(!RTW88WPA3::profile(b->ies,b->ies_len,profile))continue;}
         else if(b->cipher!=WLAN_CIPHER_SUITE_CCMP && (b->cipher || (b->capabilities&0x10)))continue;
         for(unsigned band=0;band<NL80211_NUM_BANDS && !ready;++band) {
             auto*supported=_hw->wiphy->bands[band];if(!supported)continue;
@@ -3405,12 +3477,6 @@ void RTW88IEEE80211::doAuthenticate()
         }
         return;
     }
-    if (_ft.overAir) {
-        if(!sendFTAuth()){failJoin("ft-auth-tx");return;}
-        if(!authenticationCancelled() && _state==RTW88_STATE_AUTHENTICATING)
-            _timer->setTimeoutMS(700);
-        return;
-    }
     /* ----- 2. Send Authentication frame ----- */
     IOLog("rtw88: doAuthenticate: building auth frame\n");
     uint8_t auth[30] = {};
@@ -3428,84 +3494,11 @@ void RTW88IEEE80211::doAuthenticate()
     _timer->wakeAtTime(d);
 }
 
-bool RTW88IEEE80211::sendFTAuth()
-{
-    if(!_personal.ft() || !_ft.origin.matches(_personal) || !_pmkProvided ||
-       !_targetBSS.ssid_len || _targetBSS.ssid_len>32)return false;
-    uint8_t auth[224]={},key[48]={};
-    RTW88WPA3::ScopeWipe wipe{key,sizeof(key)};
-    uint32_t len=0;
-    buildAuthReq(auth,&len);
-    auth[24]=2; // FT authentication, transaction 1
-    if(!_snonceValid){read_random(_snonce,32);_snonceValid=true;}
-    RTW88FT::deriveR0(_pmk,(const uint8_t*)_targetBSS.ssid,_targetBSS.ssid_len,
-                      _ft.origin,_macAddr,key,_ft.name0);
-    size_t n=_ft.request(_personal,auth+len,sizeof(auth)-len,_macAddr,_targetBSS.bssid,_snonce);
-    if(!n || authenticationCancelled())return false;
-    roamTrace("ft-auth-request");
-    return txMgmtFrame(auth,uint32_t(len+n));
-}
-
-void RTW88IEEE80211::receiveFTAuth(const uint8_t *f,size_t n)
-{
-    if(_state!=RTW88_STATE_AUTHENTICATING || authenticationCancelled() ||
-       !rtw88ResponsePeer(f,n,_macAddr,_targetBSS.bssid) || f[0]!=0xb0 || (f[1]&0x47) ||
-       RTW88Enterprise::le16(f+24)!=2 || RTW88Enterprise::le16(f+26)!=2)return;
-    if(RTW88Enterprise::le16(f+28)){
-        if(!retryPlainPSK())failJoin("ft-auth-rejected");
-        return;
-    }
-    if(!_ft.authResponse(f+30,n-30,_snonce,_anonce))return;
-    if(!_ft.derive(_pmk,(const uint8_t*)_targetBSS.ssid,_targetBSS.ssid_len,
-                   _macAddr,_targetBSS.bssid,_snonce,_anonce,_ptk)){
-        failJoin("ft-derive");return;
-    }
-    _timer->cancelTimeout();
-    roamTrace("ft-auth-response");
-    doAssociate();
-}
-
-bool RTW88IEEE80211::retryPlainPSK()
-{
-    // One new full handshake only when this AP explicitly advertises PSK.
-    // No retry on SAE, enterprise, FT-only, or after any key was installed.
-    if(!_personal.ft() || !_personal.plain || _sta || _ptkConf || !_connectTC ||
-       authenticationCancelled() || !_powered || _authAttempts>=3)return false;
-    _timer->cancelTimeout();
-    _ft={};_snonceValid=false;
-    RTW88WPA3::wipe(_ptk,sizeof(_ptk));
-    _targetBSS.akm=_personal.akm=RTW88Enterprise::Psk;
-    _assocRsnIELen=uint16_t(_personal.rsn(_assocRsnIE));
-    ++_ftFallbacks;roamTrace("ft-retry-wpa2-psk");
-    _state=RTW88_STATE_AUTHENTICATING;
-    thread_call_enter(_connectTC);
-    return true;
-}
-
-bool RTW88IEEE80211::finishFT(const uint8_t *gtk,uint8_t index,const RTW88FT::ManagementKey &management)
-{
-    if(_personal.pmf!=bool(management.integrity.key))return false;
-    if(authenticationCancelled() || !_ft.authenticated || _ft.established ||
-       !installKey(&_ptkConf,true,0,WLAN_CIPHER_SUITE_CCMP,_ptk+32,16) ||
-       !installKey(&_gtkConf,false,index,WLAN_CIPHER_SUITE_CCMP,gtk,16))return false;
-    _timer->cancelTimeout();
-    if(_personal.pmf)management.integrity.install(_sae,_macAddr,_targetBSS.bssid,_ptk+32);
-    _ft.established=true;_ft.overAir=false;
-    _handshakePending=false;_m3KeysInstalled=true;
-    // The association used FT, not an EAPOL M1. Do not accept an unsolicited M3.
-    _snonceValid=false;
-    _associatedVisible=true;_state=RTW88_STATE_CONNECTED;
-    ++_ftSuccess;roamTrace("ft-reassociation-keyed");
-    if(_parent)_parent->setLinkStatus(kIONetworkLinkActive|kIONetworkLinkValid);
-    startTxAggregation();
-    return true;
-}
-
 void RTW88IEEE80211::doAssociate()
 {
     if (!_hw || !_vif) return;
 
-    uint8_t assoc[512] = {};
+    uint8_t assoc[256] = {};
     uint32_t assoclen  = 0;
     if (authenticationCancelled()) return;
     if (!buildAssocReq(assoc, &assoclen)) { failJoin("assoc-build"); return; }
@@ -3662,28 +3655,6 @@ void RTW88IEEE80211::processAssocResponse(struct sk_buff *skb)
     uint16_t status = 0, aid = 0;
     bool valid = rtw88AssocResponse(skb->data, skb->len, _macAddr,
                                     _targetBSS.bssid, &status, &aid);
-    uint8_t ftGTK[16]={},ftIndex=0;
-    RTW88FT::ManagementKey management;
-    RTW88WPA3::ScopeWipe wipeGTK{ftGTK,sizeof(ftGTK)};
-    if(valid && !authenticationCancelled() && _personal.ft()) {
-        const auto *ies=skb->data+30;
-        const size_t len=skb->len-30;
-        if((skb->data[0]&0xfc)!=(_ft.overAir?0x30:0x10)){
-            kfree_skb(skb);return;
-        }
-        if(!status && !(_ft.overAir?
-            _ft.reassoc(ies,len,_macAddr,_targetBSS.bssid,_snonce,_anonce,_ptk,ftGTK,ftIndex,management):
-            _ft.initial(_personal,ies,len))){
-            // An unverified response cannot trigger an immediate policy change.
-            // Keep the original deadline and allow the real response to arrive.
-            kfree_skb(skb);return;
-        }
-        if(status){
-            kfree_skb(skb);
-            if(!retryPlainPSK())failJoin("ft-association-rejected");
-            return;
-        }
-    }
     struct rtw88_peer_caps peer = {};
     RTW88ChanWidth::Ops assocOps {};
     if (valid && status == 0) {
@@ -3799,10 +3770,6 @@ void RTW88IEEE80211::processAssocResponse(struct sk_buff *skb)
         rtw88_coex_join_end(_hw, true);
     }
 
-    if(_ft.overAir){
-        if(!finishFT(ftGTK,ftIndex,management))failJoin("ft-key-install");
-        return;
-    }
     if (_wpa2 && !_externalSupplicant) {
         _state = RTW88_STATE_HANDSHAKING;
         roamTrace("waiting-eapol-m1");
@@ -3884,7 +3851,7 @@ bool RTW88IEEE80211::buildAssocReq(uint8_t *buf, uint32_t *len)
         !_externalSupplicant && !_enterprise &&
         _targetBSS.cipher == WLAN_CIPHER_SUITE_CCMP &&
         RTW88Roaming::capabilities(_targetBSS.ies, _targetBSS.ies_len, roamCaps);
-    const bool managementSupported=_saeMode || _personal.pmf || !roamCaps.pmfRequired;
+    const bool managementSupported=_saeMode || !roamCaps.pmfRequired;
     const bool requestRrm=roamSupported && roamCaps.neighborReport && managementSupported;
     _stationBTM=roamSupported && roamCaps.btm && managementSupported &&
         _roamSwitchEnabled && _autoRoamEnabled && _parent && _parent->btmControlAvailable();
@@ -3900,10 +3867,6 @@ bool RTW88IEEE80211::buildAssocReq(uint8_t *buf, uint32_t *len)
     body[2] = 10; body[3] = 0;
     body += 4;
 
-    if(_ft.overAir){
-        hdr->frame_control=cpu_to_le16(IEEE80211_FTYPE_MGMT | 0x0020);
-        memcpy(body,_ft.previous,6);body+=6;
-    }
     /* SSID IE */
     body[0] = WLAN_EID_SSID;
     body[1] = (uint8_t)_targetBSS.ssid_len;
@@ -4026,7 +3989,7 @@ bool RTW88IEEE80211::buildAssocReq(uint8_t *buf, uint32_t *len)
         static const uint8_t btm[]={127,3,0,0,8}; // Extended capability bit 19.
         memcpy(body,btm,sizeof(btm));body+=sizeof(btm);
     }
-
+    // No MDIE, FTIE or FT AKMs: 802.11r is not implemented.
 
     /* Advertise the cipher choice we actually implement: pairwise CCMP/AES
      * with the AP's selected group cipher.  Mixed TKIP+AES APs often list
@@ -4038,15 +4001,9 @@ bool RTW88IEEE80211::buildAssocReq(uint8_t *buf, uint32_t *len)
             _assocRsnIE[0] == 48 && (uint16_t)(_assocRsnIE[1] + 2) == _assocRsnIELen) {
             memcpy(body, _assocRsnIE, _assocRsnIELen);
             body += _assocRsnIELen;
-        } else if(_ft.overAir){
-            size_t n=_ft.request(_personal,body,512-size_t(body-buf),_macAddr,
-                                 _targetBSS.bssid,_snonce,_anonce,_ptk);
-            if(!n)return false;
-            body+=n;
         } else {
-            if(!_personal.akm)return false;
-            body+=_personal.rsn(body);
-            if(_personal.ft()){memcpy(body,_personal.md,5);body+=5;}
+            uint16_t rsn_len = rtw88BuildSelectedRsnIe(body, _targetBSS.group_cipher);
+            body += rsn_len;
         }
     }
 
@@ -4092,10 +4049,6 @@ IOReturn RTW88IEEE80211::copyTargetIEs(uint8_t *out, uint32_t capacity, uint32_t
 IOReturn RTW88IEEE80211::copyTargetRsnIE(uint8_t *out, uint16_t capacity, uint16_t *len) const
 {
     if (!out || !len) return kIOReturnBadArgument;
-    if (_personal.akm) {
-        if(capacity<(_personal.pmf?28:22))return kIOReturnNoSpace;
-        *len=uint16_t(_personal.rsn(out));return kIOReturnSuccess;
-    }
     if (_assocRsnIELen >= 2) {
         if (capacity < _assocRsnIELen) return kIOReturnNoSpace;
         memcpy(out, _assocRsnIE, _assocRsnIELen);
@@ -4189,7 +4142,7 @@ void RTW88IEEE80211::clearDeferredJoin()
     _deferredPMKValid = false;
     _deferredBSSIDValid = false;
     _deferredExternalSupplicant = false;
-    _deferredSAE = false; _deferredMenu=0;
+    _deferredSAE = false;
     _deferredStationAddress = {};
     bzero(_deferredSSID, sizeof(_deferredSSID));
     bzero(_deferredPassword, sizeof(_deferredPassword));
@@ -4403,9 +4356,7 @@ void RTW88IEEE80211::doDisconnect()
     memcpy(hdr->addr3, _targetBSS.bssid, 6);
     uint8_t *body = deauth + sizeof(*hdr);
     body[0] = WLAN_REASON_DEAUTH_LEAVING; body[1] = 0;
-    // Keep the mobility context at the distribution system during FT.
-    const bool submitted = !(_roamSwitchInternal && _roamSwitch.origin.len &&
-        _roamSwitch.phase==1 && _ft.established) && txMgmtFrame(deauth, sizeof(*hdr) + 2);
+    const bool submitted = txMgmtFrame(deauth, sizeof(*hdr) + 2);
     roamTrace("disconnect-deauth-submitted", unsigned(submitted));
     clearKeys();
     clearAssocRsnIE();
@@ -4444,7 +4395,7 @@ void RTW88IEEE80211::doDisconnect()
 void RTW88IEEE80211::handleEAPOL(const uint8_t *data, uint32_t len)
 {
     if (_saeMode) { wpa3Eapol(data,len); return; }
-    if (!data || len < 99 || data[0]<1 || data[0]>3 || data[1] != 3)
+    if (!data || len < 99 || data[1] != 3)
         return;
 
     uint16_t eapol_body_len = (uint16_t)((data[2] << 8) | data[3]);
@@ -4453,7 +4404,7 @@ void RTW88IEEE80211::handleEAPOL(const uint8_t *data, uint32_t len)
         return;
 
     uint16_t key_info = (uint16_t)((data[5] << 8) | data[6]);
-    if (data[4] != 2 || (key_info & 7) != _personal.descriptor() || (key_info & 0x0c00)) {
+    if (data[4] != 2 || (key_info & 7) != 2 || (key_info & 0x0c00)) {
         IOLog("rtw88: unsupported EAPOL descriptor/flags ki=0x%04x\n", key_info);
         return;
     }
@@ -4464,18 +4415,13 @@ void RTW88IEEE80211::handleEAPOL(const uint8_t *data, uint32_t len)
     bool is_g1 = !(key_info & 0x0008) && (key_info & 0x13c0) == 0x1380;
     uint16_t key_data_len = (uint16_t)((data[97] << 8) | data[98]);
 
-    const bool connectedScan=_state==RTW88_STATE_SCANNING &&
-        _scanReturnState==RTW88_STATE_CONNECTED && _associatedVisible;
-    if(_personal.akm && (99u+key_data_len!=eapol_len ||
-       (_state!=RTW88_STATE_HANDSHAKING && _state!=RTW88_STATE_CONNECTED &&
-        !(connectedScan && (is_g1 || is_m3)))))return;
     IOLog("rtw88: EAPOL key_info=0x%04x key_data_len=%u M1=%d M3=%d G1=%d\n",
           key_info, key_data_len, is_m1, is_m3, is_g1);
 
     if (is_g1) {
         /* Only on an established pairwise association: the MIC and key-data
          * wrapping use the installed PTK, and message 2 is sent under it. */
-        if ((_state != RTW88_STATE_CONNECTED && !connectedScan) || !_m3KeysInstalled ||
+        if (_state != RTW88_STATE_CONNECTED || !_m3KeysInstalled ||
             _handshakePending || !_ptkConf) {
             IOLog("rtw88: group M1 dropped: no established PTK state=%d\n", (int)_state);
             return;
@@ -4485,7 +4431,7 @@ void RTW88IEEE80211::handleEAPOL(const uint8_t *data, uint32_t len)
             IOLog("rtw88: stale group M1 dropped\n");
             return;
         }
-        if (!(_personal.cmac()?RTW88FT::validMic(_ptk,data,eapol_len):eapol_mic_ok(_ptk, data, eapol_len))) {
+        if (!eapol_mic_ok(_ptk, data, eapol_len)) {
             IOLog("rtw88: EAPOL group M1 MIC check failed\n");
             return;
         }
@@ -4494,8 +4440,7 @@ void RTW88IEEE80211::handleEAPOL(const uint8_t *data, uint32_t len)
             return;
         }
 
-        uint8_t unwrapped[384] = {};
-        RTW88WPA3::ScopeWipe wipeUnwrapped{unwrapped,sizeof(unwrapped)};
+        uint8_t unwrapped[256] = {};
         uint16_t unwrapped_len = 0;
         if (key_data_len > sizeof(unwrapped) + 8 ||
             !aes_unwrap_128(_ptk + 16, data + 99, key_data_len,
@@ -4504,7 +4449,6 @@ void RTW88IEEE80211::handleEAPOL(const uint8_t *data, uint32_t len)
             return;
         }
         uint8_t gtk[32] = {};
-        RTW88WPA3::ScopeWipe wipeGroup{gtk,sizeof(gtk)};
         uint8_t gtk_len = 0;
         uint8_t gtk_idx = 0;
         if (!extract_gtk_from_kde(unwrapped, unwrapped_len, gtk, &gtk_len, &gtk_idx) ||
@@ -4512,8 +4456,6 @@ void RTW88IEEE80211::handleEAPOL(const uint8_t *data, uint32_t len)
             IOLog("rtw88: no GTK KDE found in group M1 key data\n");
             return;
         }
-        RTW88Personal::Integrity integrity;
-        if(_personal.pmf && !integrity.parse(unwrapped,unwrapped_len,_sae,ctr==0))return;
         /* An identical replay counter is a duplicate delivery. Answer it
          * again, but never let it change key material. */
         if (ctr == 0 && (!_gtkConf || _gtkConf->keyidx != gtk_idx ||
@@ -4531,7 +4473,6 @@ void RTW88IEEE80211::handleEAPOL(const uint8_t *data, uint32_t len)
             IOLog("rtw88: group key install failed idx=%u len=%u\n", gtk_idx, gtk_len);
             return;
         }
-        if(_personal.pmf)integrity.install(_sae,_macAddr,_targetBSS.bssid,_ptk+32);
         bool sent = sendEAPOLKey(5, _replayCtr, false, false, true);
         IOLog("rtw88: group key handshake gtk_idx=%u gtk_len=%u duplicate=%d G2 submission=%d\n",
               gtk_idx, gtk_len, ctr == 0, sent);
@@ -4543,7 +4484,7 @@ void RTW88IEEE80211::handleEAPOL(const uint8_t *data, uint32_t len)
     }
     if (is_m1) {
         roamTrace("eapol-m1-received");
-        if (((_snonceValid || _m3KeysInstalled) && memcmp(data + 9, _replayCtr, 8) < 0) ||
+        if ((_snonceValid && memcmp(data + 9, _replayCtr, 8) < 0) ||
             (_m3KeysInstalled && memcmp(data + 9, _installedM3ReplayCtr, 8) <= 0)) {
             IOLog("rtw88: stale M1 dropped\n");
             return;
@@ -4555,12 +4496,7 @@ void RTW88IEEE80211::handleEAPOL(const uint8_t *data, uint32_t len)
         _snonceValid = true;
         _handshakePending = true;
         IOLog("rtw88: M1 fresh=%d rekey=%d\n", fresh, _m3KeysInstalled);
-        if(_personal.ft()){
-            if(!_ft.derive(_pmk,(const uint8_t*)_targetBSS.ssid,_targetBSS.ssid_len,
-                           _macAddr,_targetBSS.bssid,_snonce,_anonce,_ptk))return;
-        }else if(_personal.akm==RTW88Personal::Sha256)
-            RTW88FT::shaPTK(_pmk,_macAddr,_targetBSS.bssid,_snonce,_anonce,_ptk);
-        else derivePTK(_pmk, _anonce, _snonce, _macAddr, _targetBSS.bssid, _ptk);
+        derivePTK(_pmk, _anonce, _snonce, _macAddr, _targetBSS.bssid, _ptk);
         memcpy(_replayCtr, data + 9, 8);
         if (!sendEAPOLKey(2, _replayCtr, false, false, true)) {
             roamTrace("eapol-m2-tx-failed");
@@ -4580,7 +4516,7 @@ void RTW88IEEE80211::handleEAPOL(const uint8_t *data, uint32_t len)
             IOLog("rtw88: M3 dropped: nonce/replay/handshake mismatch\n");
             return;
         }
-        if (!(_personal.cmac()?RTW88FT::validMic(_ptk,data,eapol_len):eapol_mic_ok(_ptk, data, eapol_len))) {
+        if (!eapol_mic_ok(_ptk, data, eapol_len)) {
             roamTrace("eapol-m3-mic-failed");
             IOLog("rtw88: EAPOL M3 MIC check failed\n");
             return;
@@ -4592,12 +4528,10 @@ void RTW88IEEE80211::handleEAPOL(const uint8_t *data, uint32_t len)
         }
 
         uint8_t gtk[32] = {};
-        RTW88WPA3::ScopeWipe wipeGroup{gtk,sizeof(gtk)};
         uint8_t gtk_len = 0;
         uint8_t gtk_idx = 0;
         const uint8_t *key_data = data + 99;
-        uint8_t unwrapped[384] = {};
-        RTW88WPA3::ScopeWipe wipeUnwrapped{unwrapped,sizeof(unwrapped)};
+        uint8_t unwrapped[256] = {};
         uint16_t unwrapped_len = 0;
 
         if (key_data_len) {
@@ -4622,10 +4556,6 @@ void RTW88IEEE80211::handleEAPOL(const uint8_t *data, uint32_t len)
         }
 
         bool duplicate = _m3KeysInstalled && !_handshakePending;
-        if(_personal.akm && (!(key_info&0x1000) || !(key_info&0x0200) || !gtk_len))return;
-        if(_personal.ft() && !_ft.checkM3(key_data,key_data_len))return;
-        RTW88Personal::Integrity integrity;
-        if(_personal.pmf && !integrity.parse(key_data,key_data_len,_sae,duplicate))return;
         if (duplicate && (!_ptkConf || memcmp(_ptkConf->key, _ptk + 32, 16) != 0 ||
             (gtk_len && (!_gtkConf || _gtkConf->keyidx != gtk_idx ||
              _gtkConf->keylen != gtk_len || memcmp(_gtkConf->key, gtk, gtk_len) != 0)))) {
@@ -4647,7 +4577,6 @@ void RTW88IEEE80211::handleEAPOL(const uint8_t *data, uint32_t len)
             roamTrace("gtk-install-failed");
             return;
         }
-        if(_personal.pmf)integrity.install(_sae,_macAddr,_targetBSS.bssid,_ptk+32);
         roamTrace("data-keys-installed");
 
         if (_enterprise && !_gtkConf) return;
@@ -4669,8 +4598,6 @@ void RTW88IEEE80211::handleEAPOL(const uint8_t *data, uint32_t len)
         // The M1 deadline bounds retries, failed submissions and lost reports.
         // A duplicate on an already-open port only needs another M4.
         if (_enterprise) return;
-        if(duplicate && connectedScan)return;
-        if(_personal.ft())_ft.established=true;
         _associatedVisible = true;
         _state = RTW88_STATE_CONNECTED;
         _timer->cancelTimeout();
@@ -4715,7 +4642,7 @@ bool RTW88IEEE80211::sendEAPOLKey(int step, const uint8_t *replay_counter,
     key[0] = 2;  /* key descriptor = RSN */
     /* version=2 (HMAC-SHA1/AES); step 5 is Group Key Handshake message 2,
      * which uses the group key type and carries no nonce or key data. */
-    uint16_t ki = uint16_t(_personal.descriptor() | (step==5?0:8));
+    uint16_t ki = (step == 5) ? 0x0002 : 0x000A;
     if (mic)     ki |= 0x0100; /* MIC */
     if (install) ki |= 0x0040; /* Install */
     if (ack)     ki |= 0x0080; /* ACK */
@@ -4736,9 +4663,7 @@ bool RTW88IEEE80211::sendEAPOLKey(int step, const uint8_t *replay_counter,
             if (key_data_len > sizeof(frame) - 14 - 99) return false;
             memcpy(eapol + 99, _assocRsnIE, key_data_len);
         } else {
-            key_data_len = uint16_t(_personal.ft()?
-                _ft.message2(_personal,eapol+99,sizeof(frame)-14-99):_personal.rsn(eapol+99));
-            if(!key_data_len)return false;
+            key_data_len = rtw88BuildSelectedRsnIe(eapol + 99, _targetBSS.group_cipher);
         }
         if (99 + key_data_len > sizeof(frame) - 14)
             return false;
@@ -4756,8 +4681,7 @@ bool RTW88IEEE80211::sendEAPOLKey(int step, const uint8_t *replay_counter,
         /* MIC = first 16 bytes of HMAC-SHA1(KCK, EAPOL frame with MIC zeroed)
          * KCK = _ptk[0..15]. */
         uint8_t mic_buf[20];
-        if(_personal.cmac())rtw_sae_aes_cmac(_ptk,eapol,eapol_total,mic_buf);
-        else kern_hmac_sha1(_ptk, 16, eapol, eapol_total, mic_buf);
+        kern_hmac_sha1(_ptk, 16, eapol, eapol_total, mic_buf);
         memcpy(key + 77, mic_buf, 16);
     }
 
@@ -4802,7 +4726,7 @@ bool RTW88IEEE80211::txMgmtFrame(const uint8_t *frame, uint32_t len)
     if (!_powered || !frame || len < 24 || len > 4096 ||
         !_hw || !_hw->ops || !_hw->ops->tx || !_vif) return false;
 
-    if ((_saeMode || _personal.pmf) && _sae.authorized && !(frame[1]&0x40) &&
+    if (_saeMode && _sae.authorized && !(frame[1]&0x40) &&
         RTW88WPA3::robustManagement(frame,len))
         return wpa3TxMgmt(frame,len);
     struct sk_buff *skb = alloc_skb(len + 128, GFP_ATOMIC);
@@ -4865,7 +4789,7 @@ bool RTW88IEEE80211::roamingActionsReady() const
         _associatedVisible && _state == RTW88_STATE_CONNECTED && !_awdlOffChannel &&
         !authenticationCancelled() && _wpa2 && !_enterprise && !_externalSupplicant &&
         _targetBSS.cipher == WLAN_CIPHER_SUITE_CCMP &&
-        _ptkConf && _gtkConf && (_saeMode ? (_sae.authorized && !_sae.pending) : (!_roaming.ap.pmfRequired || (_personal.pmf && _sae.authorized)));
+        _ptkConf && _gtkConf && (_saeMode ? (_sae.authorized && !_sae.pending) : !_roaming.ap.pmfRequired);
 }
 
 bool RTW88IEEE80211::sendRoamingAction(const uint8_t *body, uint32_t length)
@@ -4936,7 +4860,7 @@ void RTW88IEEE80211::roamingTick(uint64_t nowMs)
 void RTW88IEEE80211::handleRoamingAction(const uint8_t *frame, uint32_t length,
                                        uint64_t nowMs,bool pmfVerified)
 {
-    if((_saeMode || _personal.pmf) && !pmfVerified)return; // Only the verified PMF RX path may normalize WPA3 actions.
+    if(_saeMode && !pmfVerified)return; // Only the verified PMF RX path may normalize WPA3 actions.
     // Category 3 (Block Ack) is handled separately; only RRM (5) and WNM/BTM (10) belong here.
     if (length < 26 || (frame[24] != 5 && frame[24] != 10)) return;
     if (!RTW88Roaming::actionFromAP(frame,length,_macAddr,_targetBSS.bssid))return;
@@ -5322,7 +5246,7 @@ void RTW88IEEE80211::observeBtmTx(const uint8_t *frame,uint32_t length,bool ackn
 {
     // Publish only an ACK identity; never join or re-arm a timer from TX/RX.
     if(!acknowledged || !frame || length<35 || (RTW88Enterprise::le16(frame)&0x00fc)!=0x00d0)return;
-    if(_saeMode || _personal.pmf){
+    if(_saeMode){
         if(!_btmProtectedReceipt.matches(frame,length))return;
     }else if((frame[1]&0x40) || frame[24]!=10 || frame[25]!=8 || frame[27]!=0)return;
     const uint16_t sequence=RTW88Enterprise::le16(frame+22)>>4;
@@ -5534,7 +5458,7 @@ unsigned RTW88IEEE80211::roamBSSReason(const RTW88BSS &b,uint64_t nowMs) const
     if(b.ssid_len!=_targetBSS.ssid_len || memcmp(b.ssid,_targetBSS.ssid,b.ssid_len))return SSIDMismatch;
     if(b.rssi<MinimumRSSI || b.rssi>=0)return SignalWeak;
     if(!fresh(nowMs,b.observedMs))return ScanStale;
-    if(!security(b.ies,b.ies_len,_saeMode,_ftEnabled))return TargetSecurity;
+    if(!security(b.ies,b.ies_len,_saeMode))return TargetSecurity;
     if(!((b.freq>=2400 && b.freq<=2500)||band5(b.freq)))return ChannelMissing;
     uint32_t flags=0;
     unsigned reason=roamChannelReason(b.channel,b.freq,&flags);
@@ -5779,7 +5703,6 @@ IOReturn RTW88IEEE80211::requestRoam(const uint8_t *bssid,uint64_t nowMs)
     _roamSwitch.clear();
     _roamSwitch.phase=1;_roamSwitch.started=nowMs;_roamSwitchLast=nowMs;
     memcpy(_roamSwitch.oldAP,_targetBSS.bssid,6);memcpy(_roamSwitch.target,bssid,6);
-    if(_ft.established)_roamSwitch.origin=_ft.origin;
     _roamSwitch.sae=_saeMode;
     if(_saeMode)memcpy(_roamSwitch.password,_password,sizeof(_roamSwitch.password));
     else memcpy(_roamSwitch.pmk,_pmk,32);
@@ -6721,14 +6644,13 @@ void RTW88IEEE80211::onTimer()
         break;
 
     case RTW88_STATE_AUTHENTICATING:
-        if(_ft.overAir && retryPlainPSK())break;
         roamTrace("auth-response-timeout",_authAttempts);
         IOLog("rtw88: auth timeout, retrying\n");
         if (!authenticationCancelled() && _connectTC) thread_call_enter(_connectTC);
         break;
 
     case RTW88_STATE_ASSOCIATING:
-        if(!retryPlainPSK())failJoin("assoc-timeout");
+        failJoin("assoc-timeout");
         break;
 
     case RTW88_STATE_HANDSHAKING:
@@ -7024,20 +6946,20 @@ void RTW88IEEE80211::clearWPA3()
     if(_lock)IOLockUnlock(_lock);
 }
 IOReturn RTW88IEEE80211::cmdConnectSAE(const char *ssid, const char *password, const uint8_t *bssid,
-                                     const RTW88AssocWire::StationAddress &station,uint32_t menuUpper)
+                                     const RTW88AssocWire::StationAddress &station)
 {
     if (!_parent || !_parent->roamingActionsAllowed()) return kIOReturnNotReady;
     IOWorkLoop *rxwl=_parent->rxProcessingDeferred()?_parent->getRxWorkLoop():nullptr;
     struct Request {
         const char *ssid, *password;
         const uint8_t *bssid;
-        const RTW88AssocWire::StationAddress &station;uint32_t menu;
-    } request = {ssid, password, bssid, station, menuUpper};
+        const RTW88AssocWire::StationAddress &station;
+    } request = {ssid, password, bssid, station};
     auto action=[](OSObject *owner,void *context,void*,void*,void*)->IOReturn {
         auto*self=static_cast<RTW88IEEE80211*>(owner);auto*r=static_cast<Request*>(context);
         if(self->_state!=RTW88_STATE_IDLE && !(self->_state==RTW88_STATE_SCANNING && self->_scanReturnState==RTW88_STATE_IDLE))return kIOReturnBusy;
         self->clearAssocRsnIE();
-        return self->cmdConnect(r->ssid,r->password,nullptr,r->bssid,false,true,r->station,r->menu);
+        return self->cmdConnect(r->ssid,r->password,nullptr,r->bssid,false,true,r->station);
     };
     return rxwl?rxwl->runAction(action,this,&request):action(this,&request,nullptr,nullptr,nullptr);
 }
@@ -7192,7 +7114,7 @@ bool RTW88IEEE80211::wpa3Mgmt(struct sk_buff*skb,bool &pmfVerified)
 {
     uint8_t*f=skb->data;size_t n=skb->len;
     unsigned flags=IEEE80211_SKB_RXCB(skb)->flag;
-    bool hardware=(saeHardwareCCMP() || (_personal.pmf && _ptkConf)) && (flags&RX_FLAG_RTW_CCMP_VERIFIED);
+    bool hardware=saeHardwareCCMP() && (flags&RX_FLAG_RTW_CCMP_VERIFIED);
     if((flags&RX_FLAG_RTW_INTEGRITY_FAILED) || ((flags&RX_FLAG_DECRYPTED)&&!hardware))return false;
     if(!_sae.management(f,n,pmfVerified,hardware))return false;
     skb_trim(skb,n);
@@ -7218,18 +7140,18 @@ bool RTW88IEEE80211::bssOffersSAE(const char *ssid,const uint8_t *bssid)
     IOLockUnlock(_bssLock);return supported;
 }
 
-bool RTW88IEEE80211::preferPSK(const char *ssid,const uint8_t *bssid,uint32_t upper)
+bool RTW88IEEE80211::bssOffersPSKOnly(const char *ssid,const uint8_t *bssid)
 {
     if(!ssid || !_bssLock)return false;
-    bool mixed=false,plain=false,sae=false;const size_t length=strnlen(ssid,33);
+    bool found=false;const size_t length=strnlen(ssid,33);
     IOLockLock(_bssLock);
     for(auto*b=_bssList;b;b=b->next) {
         if(b->ssid_len!=length || memcmp(b->ssid,ssid,length) || (bssid && memcmp(b->bssid,bssid,6)))continue;
-        const auto o=RTW88Personal::inspect(b->ies,b->ies_len,_ftEnabled);
-        if(o.usePSK() && o.selected.mixed){mixed=true;break;}
-        sae |= o.useSAE();
-        plain |= o.usePSK() && (upper&8);
+        size_t n=0;const uint8_t*rsn=RTW88WPA3::ie(b->ies,b->ies_len,48,n);
+        // All matching candidates must positively identify ordinary WPA2 PSK.
+        // With no BSSID, a mixed-security SSID must retain SAE selection.
+        if(!RTW88Enterprise::pskOnly(rsn,n)){found=false;break;}
+        found=true;
     }
-    IOLockUnlock(_bssLock);
-    return mixed || (plain && !sae);
+    IOLockUnlock(_bssLock);return found;
 }

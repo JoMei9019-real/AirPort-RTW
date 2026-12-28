@@ -1,24 +1,16 @@
-# Roaming in AirPort-RTW 1.4.0 Beta 1
+# Roaming in AirPort-RTW 1.3.2 Beta 1
 
 Roaming means switching between access points on the same Wi-Fi network.
 For example, your laptop can move from one repeater to another as you walk
 through your home. No extra app is needed.
 
-## WPA2-Personal test policy
-
-This beta deliberately uses WPA2-Personal on a single access point advertising both
-WPA2 and WPA3. Reconnecting keeps this policy. This temporarily gives up SAE on
-mixed networks. Pure WPA3 networks retain SAE and PMF. A WPA3 session only
-roams to a compatible SAE target and still performs a fresh handshake.
-
-The WPA2 path supports CCMP pairwise encryption, PSK, PSK-SHA256 and experimental
-over-the-air FT-PSK. Ordinary PSK also accepts TKIP as the group cipher.
-FT requires CCMP for both pairwise and group traffic. Required PMF uses
-BIP-CMAC-128. The driver needs an advertised mobility domain and FT-PSK
-on both APs for a fast switch. The first connection sets up keys via EAPOL.
-The next compatible AP can use FT authentication and reassociation directly.
-A rejection or timeout before key installation can trigger a single ordinary
-PSK retry if the target explicitly supports PSK. Keep another working EFI for testing.
+WPA3-Personal AP switches have been observed in device testing. Every target must offer SAE,
+CCMP and PMF, including on transition networks. WPA2-only repeaters are
+skipped. Each switch performs fresh SAE authentication and key negotiation;
+it can interrupt traffic for several seconds. Compatibility with every router
+is not guaranteed.
+The password stays only in kernel memory while the profile is active so SAE
+can authenticate another AP; disconnect, power-off and teardown erase it.
 
 ## How it works
 
@@ -35,9 +27,9 @@ points and can switch when it finds a better compatible connection.
 - Signal thresholds and a 60-second cooldown help avoid repeated switches
   back and forth.
 
-A switch can interrupt traffic. For a comparison, add only **`-rtwnoft`**
-and reboot to keep ordinary roaming enabled while disabling FT. A network
-offering only FT-PSK cannot be joined with FT disabled.
+A switch can briefly interrupt traffic. **802.11r Fast Transition is not
+implemented**, so the driver still needs to authenticate and set up encryption
+with the new access point.
 
 ## Turn automatic roaming off or on
 
@@ -60,26 +52,7 @@ Open Terminal and run:
 ioreg -r -c AirPortRTW -l | grep DriverBuild
 ```
 
-Check for `1.4.0-beta.1`. Allow a few seconds for the counters to refresh.
-
-```sh
-ioreg -r -c AirPortRTW -l -w0 | grep -E '"(STA_WPA2_[A-Z_]+|STA_TRANSITION_POLICY|ROAM_FT_[A-Z_]+|ROAM_R_FT_ENABLED|WPA3Active)"'
-```
-
-| Property | Meaning |
-| --- | --- |
-| `STA_TRANSITION_POLICY` | `wpa2-only` for mixed networks in this beta |
-| `STA_WPA2_MIXED` | The selected personal network advertised WPA2 and WPA3 |
-| `STA_WPA2_AKM` | Selected method (2 PSK, 4 FT-PSK, 6 PSK-SHA256, 0 none of these) |
-| `STA_WPA2_PMF` | Management frame protection selected for WPA2 |
-| `ROAM_R_FT_ENABLED` | FT allowed by the driver settings |
-| `ROAM_FT_ATTEMPTS` | Over-the-air FT switches started |
-| `ROAM_FT_SUCCESS` | Verified FT reassociations with keys installed |
-| `ROAM_FT_FALLBACKS` | Full PSK retries after an FT attempt or initial FT join |
-
-Record the counters before and after the walk. AKM 4 alone does not establish
-that the AP changed. Look for an increase in `ROAM_FT_SUCCESS` and check
-traffic separately. An unchanged counter can mean no switch was attempted.
+For this release, the result should show `1.3.2 Beta 1`.
 
 ## Try roaming
 
@@ -115,8 +88,8 @@ and Beacon Measurement replies still need testing with more hardware.
 
 ## Known limitations
 
-- Over-the-air FT-PSK is experimental. FT over the distribution system and
-  FT-SAE are unsupported. Hardware interoperability is still unverified.
+- Some automatic connections after boot may select WPA2 on a transition
+  network. Disconnecting and reconnecting has selected WPA3; the cause is open.
 - Sporadic SAE rejections and a DHCP failure on one WPA3 guest network remain
   under investigation. Neither is claimed fixed by the scan/roaming changes.
 
@@ -125,7 +98,7 @@ and Beacon Measurement replies still need testing with more hardware.
 - Reconnecting after sleep can be slow. Deep sleep and hibernation are not
   fully validated on all systems.
 - WPA2-Enterprise is experimental and has not been verified on hardware.
-  Enterprise roaming, including FT-EAP, remains unsupported.
+  Enterprise roaming and 802.11r are not implemented.
 
 See the [1.2.0 release notes](https://github.com/JoMei9019-real/AirPort-RTW/releases/tag/v1.2.0) for the full release scope and
 the [installation guide](INSTALLATION.md) for setup.
