@@ -1,4 +1,4 @@
-# Roaming in AirPort-RTW 1.3.2 Beta 2
+# Roaming in AirPort-RTW 1.3.2 Beta 3
 
 Roaming means switching between access points on the same Wi-Fi network.
 For example, your laptop can move from one repeater to another as you walk
@@ -52,7 +52,7 @@ Open Terminal and run:
 ioreg -r -c AirPortRTW -l | grep DriverBuild
 ```
 
-For this beta, the result should show `1.3.2-beta.2`.
+For this beta, the result should show `1.3.2-beta.3`.
 
 ## Try roaming
 

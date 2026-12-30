@@ -1,4 +1,4 @@
-# Wi-Fi watchdog diagnostics in 1.3.2 Beta 2
+# Wi-Fi watchdog diagnostics in 1.3.2 Beta 3
 
 The watchdog starts **off**. It records possible Wi-Fi stalls while the Mac
 is connected. It never resets the radio, forces a reconnect, sends test
@@ -8,7 +8,7 @@ traffic or changes Bluetooth settings. Existing queue handling stays active.
 
 Install only `AirPortRTW.kext` in your EFI and boot the new driver. Keep the
 included `rtw-watchdog` executable in the extracted folder on macOS. In
-Terminal, change to that folder. Confirm the loaded build is `1.3.2-beta.2`.
+Terminal, change to that folder. Confirm the loaded build is `1.3.2-beta.3`.
 
 ```sh
 ioreg -r -c AirPortRTW -l -w0 | grep '"DriverBuild"'

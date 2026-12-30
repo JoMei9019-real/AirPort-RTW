@@ -4,6 +4,14 @@ AirPort-RTW is distributed under the GNU General Public License, version 2
 (`LICENSE`). This file records the license notices that the GPL requires to
 travel with the source.
 
+## PCIe and timer fixes
+
+On 2026-12-30 AirPort-RTW 1.3.2 Beta 3 adapted ideas from
+[kodeaqua's PCIe helpers](https://github.com/kodeaqua/AirPort-RTW/commit/6a3297069974b1ecdaf8264bfc6ae53210a67199)
+and [timer cancellation fix](https://github.com/kodeaqua/AirPort-RTW/commit/0ba36312c6191e3b1fdd6091df2d19e5a2f08a0f).
+This implementation validates the rtw88 capability and blocks timer rearming
+while the public-KPI wrapper drains pending callbacks.
+
 ## Watchdog diagnostics
 
 On 2026-12-30 AirPort-RTW adapted the monitor from

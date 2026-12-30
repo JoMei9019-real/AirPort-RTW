@@ -1,9 +1,15 @@
-# AirPort-RTW 1.3.2 Beta 2
+# AirPort-RTW 1.3.2 Beta 3
 
 A Wi-Fi driver for supported Realtek PCIe cards on x86_64 Hackintosh systems.
 It works with the normal macOS Wi-Fi menu.
 
-**Beta 2 adds an optional [Wi-Fi watchdog](docs/WATCHDOG.md).**
+**Beta 3 fixes PCIe register access and timer cancellation.**
+The driver looks up the PCI Express capability on each card. On the RTL8821CE,
+it checks whether the card supports disabling the completion timeout and reads
+back any change. An active callback cannot rearm its timer during synchronous
+cancellation. Both changes apply automatically. Hardware validation is pending.
+
+**Beta 2 introduced an optional [Wi-Fi watchdog](docs/WATCHDOG.md).**
 It records signs of a stalled link. It starts disabled and never restarts the
 radio. Enable it from Terminal or add `-rtwwatchdog` to your OpenCore boot
 arguments. Thanks to [aezrie](https://github.com/aezrie/AirPort-RTW/commit/274086527cb82926f75c5a00df65e6277f1f1249)
@@ -55,7 +61,7 @@ guarantee compatibility with every laptop or EFI configuration.
 ## Install or update
 
 1. Back up your working EFI folder and keep a way to restore it.
-2. For this beta, extract **AirPortRTW-1.3.2-beta.2.zip** from the build artifacts.
+2. For this beta, extract **AirPortRTW-1.3.2-beta.3.zip** from the build artifacts.
    Keep a bootable backup of the working EFI before changing the kext.
    Keep `BOOT-ARGS.txt` and the optional `rtw-watchdog` command on macOS.
    Only the kext goes into the EFI.
@@ -76,7 +82,29 @@ To check which build is loaded, run this in Terminal:
 ioreg -r -c AirPortRTW -l | grep DriverBuild
 ```
 
-For this beta, the result should show `1.3.2-beta.2`.
+For this beta, the result should show `1.3.2-beta.3`.
+
+## Check Beta 3 on hardware
+
+After boot, run this command in Terminal.
+
+```sh
+ioreg -r -c AirPortRTW -l -w0 | grep -E '"(DriverBuild|PCIE_CAP_OFFSET|PCIE_LINK_CONTROL_VALID|PCIE_TIMEOUT_STATUS)"'
+```
+
+The capability offset depends on the device. A valid Link Control read shows
+`PCIE_LINK_CONTROL_VALID = Yes`. The timeout status describes the initial probe.
+
+| Status | Meaning |
+| --- | --- |
+| `verified` or `already-set` | The requested setting was read back successfully or was already in place. |
+| `unsupported` | The card did not advertise support. The driver skipped the write. |
+| `not-requested` | The core did not request the change. This is expected on other chips. |
+| `unavailable`, `write-failed` or `readback-failed` | The driver could not access the setting or confirm the change. Include the output in a test report. |
+
+Test a large download alongside an upload, then repeat after sleep and wake.
+Include the card model and whether Wi-Fi reconnected. These fixes do not
+guarantee a throughput improvement.
 
 ## Watchdog diagnostics
 

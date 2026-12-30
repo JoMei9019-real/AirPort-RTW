@@ -13,7 +13,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = '1.3.2'
-BUILD = VERSION + '-beta.2'
+BUILD = VERSION + '-beta.3'
 NOTICES = {
     'LICENSE': 'GPL-2.0.txt',
     'NOTICE.md': 'NOTICE.md',
@@ -33,7 +33,7 @@ def verify(path):
         assert not any(name.lower().endswith(('.zip', '.tar', '.gz')) for name in names)
         info = plistlib.loads(archive.read('AirPortRTW.kext/Contents/Info.plist'))
         assert info['CFBundleVersion'] == info['CFBundleShortVersionString'] == VERSION
-        assert info['CFBundleGetInfoString'] == f'AirPortRTW {VERSION} Beta 2'
+        assert info['CFBundleGetInfoString'] == f'AirPortRTW {VERSION} Beta 3'
         binary_name = 'AirPortRTW.kext/Contents/MacOS/AirPortRTW'
         binary = archive.read(binary_name)
         assert struct.unpack_from('<II', binary) == (0xfeedfacf, 0x1000007), 'Expected thin x86_64 Mach-O'
@@ -42,7 +42,8 @@ def verify(path):
         assert b' (AirPortRTW ' + BUILD.encode() + b')' in binary
         assert b'RX_QOS_HT_CONTROL_FRAMES' in binary
         for key in (b'-rtwwatchdog', b'RTWWatchdogCommand', b'WATCHDOG_ENABLED',
-                    b'WATCHDOG_DIAGNOSTICS', b'WATCHDOG_LAST_REASON', b'WATCHDOG_ALERTS'):
+                    b'WATCHDOG_DIAGNOSTICS', b'WATCHDOG_LAST_REASON', b'WATCHDOG_ALERTS',
+                    b'PCIE_CAP_OFFSET', b'PCIE_LINK_CONTROL_VALID', b'PCIE_TIMEOUT_STATUS'):
             assert key in binary, key
         tool = archive.read('rtw-watchdog')
         assert struct.unpack_from('<I I 4x I', tool) == (0xfeedfacf, 0x1000007, 2)
@@ -54,7 +55,7 @@ def verify(path):
         for name in NOTICES.values():
             assert archive.read('AirPortRTW.kext/Contents/Resources/Notices/' + name)
         boot_args = archive.read('BOOT-ARGS.txt').decode('utf-8')
-        assert boot_args.startswith(f'AirPort-RTW {VERSION} Beta 2 - ')
+        assert boot_args.startswith(f'AirPort-RTW {VERSION} Beta 3 - ')
         source = (ROOT / 'src/kext/AirPortRTW.cpp').read_text()
         parsed = set(re.findall(r'PE_parse_boot_argn\("([^"]+)"', source))
         documented = set(re.findall(r'^(-?rtw[a-z0-9]+)$', boot_args, re.M))

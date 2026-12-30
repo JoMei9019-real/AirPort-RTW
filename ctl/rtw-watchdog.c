@@ -22,7 +22,7 @@ static int read_status(io_service_t service, const char *command) {
              CFStringGetCString((CFStringRef)value, text, sizeof(text), kCFStringEncodingUTF8);
     if (value) CFRelease(value);
     if (!ok) {
-        fprintf(stderr, "Watchdog unavailable. Check that AirPortRTW 1.3.2 Beta 2 is loaded.\n");
+        fprintf(stderr, "Watchdog unavailable. Check that AirPortRTW 1.3.2 Beta 3 is loaded.\n");
         return 1;
     }
     puts(text);
