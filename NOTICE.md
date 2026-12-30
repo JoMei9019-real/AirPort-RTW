@@ -4,6 +4,13 @@ AirPort-RTW is distributed under the GNU General Public License, version 2
 (`LICENSE`). This file records the license notices that the GPL requires to
 travel with the source.
 
+## Watchdog diagnostics
+
+On 2026-12-30 AirPort-RTW adapted the monitor from
+[aezrie/AirPort-RTW, commit 2740865](https://github.com/aezrie/AirPort-RTW/commit/274086527cb82926f75c5a00df65e6277f1f1249)
+under GPL-2.0 OR BSD-3-Clause. This version removes radio recovery,
+adds opt-in controls and counts diagnostic episodes per association.
+
 ## Derived source
 
 AirPort-RTW is a derived work of GPL-2.0 licensed source:

@@ -31,6 +31,7 @@
 #include "RTW88AssocWire.hpp"
 #include "RTW88UserClient.hpp"  /* for struct RTW88StateResult */
 #include "RTW88AWDLManager.hpp"
+#include "RTW88Watchdog.hpp"
 
 
 /* The Ventura kernel SDK exposes APPLE80211_IOC_ROAM_PROFILE (216) but
@@ -318,6 +319,11 @@ private:
     IOTimerEventSource *_btmTimer = nullptr;
     char *_diagnosticsBuffer = nullptr;
     uint64_t _diagnosticsSamples = 0;
+    RTW88Watchdog::Monitor _watchdog;
+    uint32_t _watchdogLinkEpoch = 0;
+    bool _watchdogBoot = false;
+    IOReturn watchdogControl(OSDictionary *dict);
+    void publishWatchdog();
     /* Last periodic sample written to the diagnostic ring (r8 throttle). */
     static constexpr uint64_t kDiagHeartbeatSamples = 12;   /* 12 x 5 s */
     uint64_t _diagLastRingSample = 0;

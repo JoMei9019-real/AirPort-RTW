@@ -24,7 +24,7 @@ rx = (root / 'src/compat/rtw88_rx.c').read_text()
 assert not re.search(r'IOLog\([^;]*ssid=%s', backend), 'Plaintext ssid=%s leaked in IOLog'
 assert 'chip == &rtw8822c_hw_spec' in backend
 assert 'chip == &rtw8822b_hw_spec' in backend
-assert 'setProperty("DriverBuild", "1.3.2-beta.1")' in controller
+assert 'setProperty("DriverBuild", "1.3.2-beta.2")' in controller
 assert 'auto-skip-scan-strong-5g' in backend
 assert 'strong-5g-reject-2g' in backend
 assert '_awdlReceiveMode && _awdlChannel && !_awdlHopsDisabled' in backend
