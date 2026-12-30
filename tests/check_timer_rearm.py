@@ -97,7 +97,13 @@ static void clean(void){
 }
 int main(void){
     work_state_lock=IOLockAlloc();
+    // Legacy initialization must clear a stale canceling flag too.
+    t.canceling=true;
+    setup_timer(&t,NULL,123);
+    assert(t.data==123);clean();
+    t.canceling=true;
     timer_setup(&t,callback,0);
+    clean();
     assert(!del_timer_sync(&t));clean();
     fail_alloc=1;assert(!mod_timer(&t,100));clean();fail_alloc=0;
     assert(!mod_timer(&t,100) && mod_timer(&t,200));
