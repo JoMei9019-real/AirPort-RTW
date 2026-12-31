@@ -334,6 +334,12 @@ public:
         return __atomic_load_n(&_rxQoSHtControlFrames, __ATOMIC_RELAXED);
     }
     uint32_t receivedFrameCount() const { return _rxFrameCount; }
+    uint32_t dataRxDelivered() const { return __atomic_load_n(&_roamDataRx, __ATOMIC_RELAXED); }
+    bool watchdogLinkReady() const {
+        return staAssociatedForAWDL() && !staTxBlockedByAWDL() && !staTxBlockedByScan() &&
+            !roamScanActive() && !_roamSwitch.phase && !_manualScanChannelCount &&
+            !__atomic_load_n(&_roamScanWorkerPending, __ATOMIC_ACQUIRE);
+    }
     const char *scanEngine() const { return _scanEngine; }
     uint32_t scanChannelCount() const { return _lastScanChannelCount; }
     uint32_t scanVisited2GHz() const { return _scanVisited2GHz; }

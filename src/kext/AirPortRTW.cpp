@@ -153,7 +153,7 @@ bool AirPortRTW::start(IOService *provider)
     setProperty("STA_V19_DARWIN_ENOTSUP_FIX", kOSBooleanTrue);
     setProperty("STA_V20_POWERSAVE_PREFLIGHT_FIX", kOSBooleanTrue);
     IOLog("AirPortRTW: start\n");
-    setProperty("DriverBuild", "1.4.0-beta.2");
+    setProperty("DriverBuild", "1.4.0-beta.3");
     setProperty("AUTH_CAPS_SUMMARY", "open,wpa2-psk,wpa2-psk-mixed,wpa2-enterprise,wpa2-ent-mfpc,wpa3-sae,wpa3-sae-h2e,wpa3-transition,pmf-bip");
     setProperty("RX_DEFER_MODE", "controller-workloop");
     _pciDev = OSDynamicCast(IOPCIDevice, provider);
@@ -253,6 +253,10 @@ bool AirPortRTW::start(IOService *provider)
     const bool switchEnabled=switching && switching->isTrue();
     _ieee80211->setRoamSwitchEnabled(switchEnabled);
     OSBoolean *automatic=OSDynamicCast(OSBoolean,getProperty("RoamingAutoEnabled"));
+    int watchdogArg = 0;
+    _watchdogBoot = PE_parse_boot_argn("-rtwwatchdog", &watchdogArg, sizeof(watchdogArg));
+    _watchdog.setEnabled(_watchdogBoot);
+    publishWatchdog();
     int noAutoRoam=0;
     int saeSoftware=0,softwareScan=0;
     _ieee80211->setSAESoftwareCCMP(PE_parse_boot_argn("-rtwsaeswccmp",&saeSoftware,sizeof(saeSoftware)));
@@ -262,7 +266,7 @@ bool AirPortRTW::start(IOService *provider)
     setProperty("ROAM_AUTO_DISABLED_BY_BOOT_ARG",autoDisabled?kOSBooleanTrue:kOSBooleanFalse);
     int noAWDLHop=0;
     const bool noHopBootArg = PE_parse_boot_argn("-rtwnoawdlhop",&noAWDLHop,sizeof(noAWDLHop));
-    // The 1.4.0-beta.2 line keeps AWDL on the current radio channel by default.
+    // The 1.4.0-beta.3 line keeps AWDL on the current radio channel by default.
     _ieee80211->setAWDLHopsDisabled(true);
     setProperty("AWDL_HOPS_DISABLED_BY_BOOT_ARG",noHopBootArg?kOSBooleanTrue:kOSBooleanFalse);
     setProperty("ROAM_SWITCH_ENABLED",switchEnabled?kOSBooleanTrue:kOSBooleanFalse);
@@ -273,6 +277,12 @@ bool AirPortRTW::start(IOService *provider)
         return failStart(provider, "IEEE80211 start failed");
     }
     _ieeeStarted = true;
+    // Report the probe result without extra register reads on the periodic timer.
+    setProperty("PCIE_CAP_OFFSET", uint64_t(_compatPciDev->pcie_cap_offset), 32);
+    setProperty("PCIE_LINK_CONTROL_VALID",
+                _compatPciDev->pcie_link_control_valid ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("PCIE_TIMEOUT_STATUS", _compatPciDev->pcie_timeout_status ?
+                _compatPciDev->pcie_timeout_status : "not-requested");
     {
         char ccArg[8] = {};
         char parsedCc[2] = {'Z', 'Z'};
@@ -346,7 +356,7 @@ bool AirPortRTW::start(IOService *provider)
     if(_btmTimer && _workLoop->addEventSource(_btmTimer)!=kIOReturnSuccess) {
         _btmTimer->release();_btmTimer=nullptr;
     }
-    IOLog("AirPortRTW: 1.4.0-beta.2 WPA3-Personal\n");
+    IOLog("AirPortRTW: 1.4.0-beta.3 WPA3-Personal\n");
     IOLog("AirPortRTW: device started successfully\n");
     return true;
 }
@@ -436,7 +446,8 @@ void AirPortRTW::diagnosticsTimerFired(OSObject *owner, IOTimerEventSource *time
         self->setProperty("TX_QUEUE_RESUMES", backend->txEventCount(RTW88Lifecycle::QueueResumes), 32);
         self->publishLinkAndCoexTelemetry();
         self->setProperty("TX_START_CALLS", backend->txEventCount(RTW88Lifecycle::StartCalls), 32);
-        self->setProperty("TX_SUBMITTED", backend->txEventCount(RTW88Lifecycle::Submitted), 32);
+        const uint32_t submitted = backend->txEventCount(RTW88Lifecycle::Submitted);
+        self->setProperty("TX_SUBMITTED", submitted, 32);
         self->setProperty("TX_STALL_SCAN", backend->txEventCount(RTW88Lifecycle::StallScan), 32);
         self->setProperty("TX_STALL_AWDL", backend->txEventCount(RTW88Lifecycle::StallAWDL), 32);
         self->setProperty("TX_GATE_RING_CHECKS", backend->txEventCount(RTW88Lifecycle::GateRingChecks), 32);
@@ -445,7 +456,8 @@ void AirPortRTW::diagnosticsTimerFired(OSObject *owner, IOTimerEventSource *time
         self->setProperty("TX_DROP_DMA_MAP", dmaDrops, 32);
         self->setProperty("TX_DROP_HCI", hciDrops, 32);
         self->setProperty("TX_DROP_ENCAP", backend->txEventCount(RTW88Lifecycle::DropEncap), 32);
-        self->setProperty("TX_BE_AVAIL", rtw88_be_tx_avail(), 32);
+        const uint32_t beAvail = rtw88_be_tx_avail();
+        self->setProperty("TX_BE_AVAIL", beAvail, 32);
         uint32_t gates = __atomic_load_n(&self->_txGateCount, __ATOMIC_RELAXED);
         self->setProperty("TX_GATE_COUNT", gates, 32);
         bool toRing = !self->_diagRingPrimed || stalled || backlog ||
@@ -498,14 +510,40 @@ void AirPortRTW::diagnosticsTimerFired(OSObject *owner, IOTimerEventSource *time
         self->_diagLastVisible = visible;
         self->_diagLastAgg = agg;
         self->_diagLastStalled = stalled;
+        // Observe the same counters already sampled for diagnostics. Keep
+        // the existing queue maintenance independent of the watchdog.
+        if (self->_watchdog.enabled) {
+            RTW88Watchdog::Sample sample;
+            sample.nowMs = nowNs / 1000000ULL;
+            sample.eligible = self->roamingActionsAllowed() &&
+                self->_pmPowerState == kRTW88PowerStateOn && backend->watchdogLinkReady();
+            sample.link = __atomic_load_n(&self->_watchdogLinkEpoch, __ATOMIC_RELAXED);
+            sample.scan = backend->scanGeneration();
+            sample.tx = submitted;
+            sample.rx = backend->receivedFrameCount();
+            sample.delivered = backend->dataRxDelivered();
+            sample.stalled = stalled;
+            sample.available = beAvail;
+            sample.posted = posted;
+            sample.reclaimed = reclaimed;
+            if (self->_watchdog.sample(sample)) {
+                IOLog("rtw88: WATCHDOG diagnostic reason=%s uptime_ms=%llu tx=%u rx=%u data=%u avail=%u posted=%llu reclaimed=%llu\n",
+                      RTW88Watchdog::name(self->_watchdog.last), (unsigned long long)sample.nowMs,
+                      sample.tx, sample.rx, sample.delivered, sample.available,
+                      (unsigned long long)posted, (unsigned long long)reclaimed);
+            }
+        }
         /* Safety net: a queue flushed without outputPacket() calls, or a ring
          * reclaimed without a TX-resume callback, must not leave the IO80211
          * queue stalled or the ifnet output thread waiting on a gate signal. */
         self->releaseTxStall();
         self->kickGatedOutput();
         rtw88_debug_dump_tx_state_to(toRing);
+    } else if (self->_watchdog.enabled) {
+        self->_watchdog.pause();
     }
     __atomic_store_n(&self->_diagnosticsInHardware, false, __ATOMIC_SEQ_CST);
+    if (self->_watchdog.enabled) self->publishWatchdog();
     uint64_t bytes = 0;
     uint32_t n = rtw88_copy_log(self->_diagnosticsBuffer, 32768, &bytes);
     self->setProperty("DiagnosticLog", self->_diagnosticsBuffer);
@@ -595,9 +633,73 @@ void AirPortRTW::publishRoamDiagnostics()
     setProperty("DiagnosticLogSnapshotLength",uint64_t(length),32);
 }
 
+// Use a private, single-key dictionary so a diagnostics request can never
+// also perform a join, roam or radio operation. No secrets go into properties.
+IOReturn AirPortRTW::watchdogControl(OSDictionary *dict)
+{
+    if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
+        return kIOReturnNotPrivileged;
+    if (!dict || dict->getCount() != 1) return kIOReturnBadArgument;
+    auto *value = OSDynamicCast(OSString, dict->getObject("RTWWatchdogCommand"));
+    if (!value) return kIOReturnBadArgument;
+    enum class Command { On, Off, Reset };
+    Command command;
+    if (value->isEqualTo("on")) command = Command::On;
+    else if (value->isEqualTo("off")) command = Command::Off;
+    else if (value->isEqualTo("reset")) command = Command::Reset;
+    else return kIOReturnBadArgument;
+    if (!_workLoop || !_diagnosticsTimer) return kIOReturnNotReady;
+    return _workLoop->runAction([](OSObject *owner, void *context, void *, void *, void *) -> IOReturn {
+        auto *self = static_cast<AirPortRTW *>(owner);
+        if (__atomic_load_n(&self->_shutdown, __ATOMIC_ACQUIRE) || !self->_diagnosticsTimer)
+            return kIOReturnNotReady;
+        const Command request = *static_cast<const Command *>(context);
+        if (request == Command::Reset) self->_watchdog.reset();
+        else self->_watchdog.setEnabled(request == Command::On);
+        self->publishWatchdog();
+        return kIOReturnSuccess;
+    }, this, &command);
+}
+
+void AirPortRTW::publishWatchdog()
+{
+    const auto &m = _watchdog;
+    const auto &e = m.e;
+    const char *mode = m.enabled ? "diagnostic" : "off";
+    setProperty("WATCHDOG_ENABLED", m.enabled ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("WATCHDOG_BOOT_ENABLED", _watchdogBoot ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("WATCHDOG_MODE", mode);
+    setProperty("WATCHDOG_STATE", m.state());
+    setProperty("WATCHDOG_SAMPLES", m.samples, 64);
+    setProperty("WATCHDOG_ALERTS", m.alerts, 64);
+    setProperty("WATCHDOG_LAST_REASON", RTW88Watchdog::name(m.last));
+    setProperty("WATCHDOG_LAST_ALERT_MS", m.lastMs, 64);
+    setProperty("WATCHDOG_ELIGIBLE_AGE_MS", e.age(), 64);
+    setProperty("WATCHDOG_TX_STALL_AGE_MS", e.stallAge(), 64);
+    setProperty("WATCHDOG_RX_SILENCE_AGE_MS", e.silenceAge(), 64);
+    setProperty("WATCHDOG_TX_NO_DELIVERY_AGE_MS", e.noDeliveryAge(), 64);
+    setProperty("WATCHDOG_TX_NO_DELIVERY_FRAMES", e.sent, 64);
+    setProperty("WATCHDOG_RX_DATA_DELIVERED", uint64_t(e.prev.delivered), 32);
+    // One coherent, bounded snapshot for the CLI. This contains no link identifiers.
+    char text[640];
+    const int n = snprintf(text, sizeof(text),
+        "mode=%s boot_enabled=%u state=%s samples=%llu alerts=%llu\n"
+        "last_reason=%s last_alert_uptime_ms=%llu eligible_ms=%llu\n"
+        "tx_stall_ms=%llu rx_silence_ms=%llu tx_no_delivery_ms=%llu tx_no_delivery_frames=%llu\n"
+        "tx_submitted=%u rx_frames=%u rx_data_delivered=%u be_avail=%u be_posted=%llu be_reclaimed=%llu",
+        mode, unsigned(_watchdogBoot), m.state(), (unsigned long long)m.samples,
+        (unsigned long long)m.alerts, RTW88Watchdog::name(m.last), (unsigned long long)m.lastMs,
+        (unsigned long long)e.age(), (unsigned long long)e.stallAge(),
+        (unsigned long long)e.silenceAge(), (unsigned long long)e.noDeliveryAge(),
+        (unsigned long long)e.sent, e.prev.tx, e.prev.rx, e.prev.delivered, e.prev.available,
+        (unsigned long long)e.prev.posted, (unsigned long long)e.prev.reclaimed);
+    if (n > 0 && size_t(n) < sizeof(text)) setProperty("WATCHDOG_DIAGNOSTICS", text);
+}
+
 IOReturn AirPortRTW::setProperties(OSObject *properties)
 {
     auto *dict=OSDynamicCast(OSDictionary,properties);
+    if (dict && dict->getObject("RTWWatchdogCommand")) return watchdogControl(dict);
     if (dict && dict->getObject("WPA3Connect")) {
         if(IOUserClient::clientHasPrivilege(current_task(),kIOClientPrivilegeAdministrator)!=kIOReturnSuccess)
             return kIOReturnNotPrivileged;
@@ -2917,7 +3019,7 @@ __attribute__((__noinline__)) SInt32 AirPortRTW::handleNativeRequest(
         if (request_number == APPLE80211_IOC_DRIVER_VERSION) {
             char label[sizeof(d->string)] = {};
             strlcpy(label, chip, sizeof(label));
-            strlcat(label, " (AirPortRTW 1.4.0-beta.2)", sizeof(label));
+            strlcat(label, " (AirPortRTW 1.4.0-beta.3)", sizeof(label));
             d->string_len = (uint16_t)strlcpy(d->string, label, sizeof(d->string));
         } else {
             d->string_len = (uint16_t)strlcpy(d->string, chip, sizeof(d->string));
@@ -4493,6 +4595,7 @@ bool AirPortRTW::setLinkStatus(UInt32 status, const IONetworkMedium *activeMediu
     const bool ret = IO80211Controller::setLinkStatus(status, activeMedium, speed, data);
     const bool up = (status & kIONetworkLinkActive) != 0;
 
+    if (_linkUp != up) __atomic_add_fetch(&_watchdogLinkEpoch, 1U, __ATOMIC_RELAXED);
     if (_netif && (_linkUp != up || !(status & kIONetworkLinkNoNetworkChange))) {
         _linkUp = up;
         if (getCommandGate()) {

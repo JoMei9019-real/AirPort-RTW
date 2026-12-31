@@ -73,6 +73,11 @@ struct pci_dev {
     u64 rx_bytes_saved;
     u64 rx_sync_drops;
     u64 rx_alloc_drops;
+
+    /* Captured during probe, published once by AirPortRTW. */
+    u8 pcie_cap_offset;
+    bool pcie_link_control_valid;
+    const char *pcie_timeout_status;
 };
 
 /* PCI config space */
@@ -84,6 +89,8 @@ struct pci_dev {
 #define PCI_EXP_LNKCTL_CLKREQ_EN        0x100
 #define PCI_EXP_LNKCTL_ASPM_L0S         0x01
 #define PCI_EXP_LNKCTL_ASPM_L1          0x02
+#define PCI_EXP_DEVCAP2                  0x24
+#define PCI_EXP_DEVCAP2_COMP_TMOUT_DIS   0x0010
 #define PCI_EXP_DEVCTL2                  0x28
 #define PCI_EXP_DEVCTL2_COMP_TMOUT_DIS   0x0010
 
@@ -103,59 +110,137 @@ struct pci_ops_rtw88 {
 
 extern struct pci_ops_rtw88 *rtw88_pci_io_ops;
 
+/* AirPortRTW uses the 8-bit IOPCIDevice config accessors. Reject bad
+ * offsets before narrowing them. Extended configuration needs a different API. */
+static inline bool rtw88_config_range(int where, int size)
+{
+    return where >= 0 && where <= 0x100 - size && !(where & (size - 1));
+}
+
 static inline int pci_read_config_byte(struct pci_dev *dev, int where, u8 *val)
 {
-    if (rtw88_pci_io_ops) return rtw88_pci_io_ops->read_config_byte(dev, where, val);
-    *val = 0xff; return -1;
+    if (!val) return -1;
+    *val = (u8)~0U;
+    if (!dev || !rtw88_config_range(where, 1) || !rtw88_pci_io_ops ||
+        !rtw88_pci_io_ops->read_config_byte) return -1;
+    return rtw88_pci_io_ops->read_config_byte(dev, where, val);
 }
 static inline int pci_read_config_word(struct pci_dev *dev, int where, u16 *val)
 {
-    if (rtw88_pci_io_ops) return rtw88_pci_io_ops->read_config_word(dev, where, val);
-    *val = 0xffff; return -1;
+    if (!val) return -1;
+    *val = (u16)~0U;
+    if (!dev || !rtw88_config_range(where, 2) || !rtw88_pci_io_ops ||
+        !rtw88_pci_io_ops->read_config_word) return -1;
+    return rtw88_pci_io_ops->read_config_word(dev, where, val);
 }
 static inline int pci_read_config_dword(struct pci_dev *dev, int where, u32 *val)
 {
-    if (rtw88_pci_io_ops) return rtw88_pci_io_ops->read_config_dword(dev, where, val);
-    *val = 0xffffffff; return -1;
+    if (!val) return -1;
+    *val = (u32)~0U;
+    if (!dev || !rtw88_config_range(where, 4) || !rtw88_pci_io_ops ||
+        !rtw88_pci_io_ops->read_config_dword) return -1;
+    return rtw88_pci_io_ops->read_config_dword(dev, where, val);
 }
 static inline int pci_write_config_byte(struct pci_dev *dev, int where, u8 val)
 {
-    if (rtw88_pci_io_ops) return rtw88_pci_io_ops->write_config_byte(dev, where, val);
-    return -1;
+    if (!dev || !rtw88_config_range(where, 1) || !rtw88_pci_io_ops ||
+        !rtw88_pci_io_ops->write_config_byte) return -1;
+    return rtw88_pci_io_ops->write_config_byte(dev, where, val);
 }
 static inline int pci_write_config_word(struct pci_dev *dev, int where, u16 val)
 {
-    if (rtw88_pci_io_ops) return rtw88_pci_io_ops->write_config_word(dev, where, val);
-    return -1;
+    if (!dev || !rtw88_config_range(where, 2) || !rtw88_pci_io_ops ||
+        !rtw88_pci_io_ops->write_config_word) return -1;
+    return rtw88_pci_io_ops->write_config_word(dev, where, val);
 }
 static inline int pci_write_config_dword(struct pci_dev *dev, int where, u32 val)
 {
-    if (rtw88_pci_io_ops) return rtw88_pci_io_ops->write_config_dword(dev, where, val);
-    return -1;
-}
-
-static inline int pcie_capability_set_word(struct pci_dev *pdev, int where, u16 set)
-{
-    u16 val;
-    int ret;
-    ret = pci_read_config_word(pdev, 0x100 + where, &val);
-    if (ret) return ret;
-    return pci_write_config_word(pdev, 0x100 + where, val | set);
-}
-
-static inline int pcie_capability_clear_word(struct pci_dev *pdev, int where, u16 clear)
-{
-    u16 val;
-    int ret;
-    ret = pci_read_config_word(pdev, 0x100 + where, &val);
-    if (ret) return ret;
-    return pci_write_config_word(pdev, 0x100 + where, val & ~clear);
+    if (!dev || !rtw88_config_range(where, 4) || !rtw88_pci_io_ops ||
+        !rtw88_pci_io_ops->write_config_dword) return -1;
+    return rtw88_pci_io_ops->write_config_dword(dev, where, val);
 }
 
 static inline int pci_find_capability(struct pci_dev *dev, int cap)
 {
-    if (rtw88_pci_io_ops) return rtw88_pci_io_ops->pci_find_capability(dev, cap);
+    if (!dev || !rtw88_pci_io_ops || !rtw88_pci_io_ops->pci_find_capability) return 0;
+    return rtw88_pci_io_ops->pci_find_capability(dev, cap);
+}
+
+/* PCIe register positions are relative to the conventional capability.
+ * Validate the header and the entire word before accessing the device.
+ * The current rtw88 PCI core uses Link Control and Device Control 2. */
+static inline int rtw88_pcie_word_offset(struct pci_dev *dev, int pos)
+{
+    int base = pci_find_capability(dev, PCI_CAP_ID_EXP);
+    u32 header;
+    if (base < 0x40 || !rtw88_config_range(base, 4) ||
+        pos < 0 || pos > 0xfe - base || (pos & 1) ||
+        pci_read_config_dword(dev, base, &header) ||
+        (header & 0xff) != PCI_CAP_ID_EXP) return -1;
+    unsigned int version = (header >> 16) & 0xf;
+    int next = (header >> 8) & 0xff;
+    if ((version != 1 && version != 2) ||
+        (next && (next < 0x40 || (next & 3) || next == base ||
+                  (next > base && next < base + pos + 2)))) return -1;
+    dev->pcie_cap_offset = (u8)base;
+    if (pos >= PCI_EXP_DEVCAP2 && version < 2) return -1;
+    return base + pos;
+}
+
+static inline int pcie_capability_read_word(struct pci_dev *dev, int pos, u16 *val)
+{
+    if (!val) return -1;
+    *val = 0;
+    if (dev && pos == PCI_EXP_LNKCTL) dev->pcie_link_control_valid = false;
+    int where = rtw88_pcie_word_offset(dev, pos);
+    u16 word;
+    if (where < 0 || pci_read_config_word(dev, where, &word) || word == 0xffff)
+        return -1;
+    *val = word;
+    if (pos == PCI_EXP_LNKCTL) dev->pcie_link_control_valid = true;
     return 0;
+}
+
+static inline int rtw88_pcie_update_word(struct pci_dev *dev, int pos, u16 clear, u16 set)
+{
+    if (!dev || (pos != PCI_EXP_LNKCTL && pos != PCI_EXP_DEVCTL2)) return -1;
+    bool timeout = pos == PCI_EXP_DEVCTL2 && (set & PCI_EXP_DEVCTL2_COMP_TMOUT_DIS);
+    if (timeout) dev->pcie_timeout_status = "unavailable";
+    int where = rtw88_pcie_word_offset(dev, pos);
+    if (where < 0) return -1;
+    if (timeout) {
+        u32 caps;
+        if (pci_read_config_dword(dev, where - PCI_EXP_DEVCTL2 + PCI_EXP_DEVCAP2, &caps) ||
+            caps == 0xffffffffU) return -1;
+        if (!(caps & PCI_EXP_DEVCAP2_COMP_TMOUT_DIS)) {
+            dev->pcie_timeout_status = "unsupported";
+            return -1;
+        }
+    }
+    u16 old, actual;
+    if (pci_read_config_word(dev, where, &old) || old == 0xffff) return -1;
+    u16 value = (u16)((old & ~clear) | set);
+    if (old == value) {
+        if (timeout) dev->pcie_timeout_status = "already-set";
+        return 0;
+    }
+    if (timeout) dev->pcie_timeout_status = "write-failed";
+    if (pci_write_config_word(dev, where, value)) return -1;
+    if (timeout) dev->pcie_timeout_status = "readback-failed";
+    if (pci_read_config_word(dev, where, &actual) || actual == 0xffff ||
+        ((value ^ actual) & (clear | set))) return -1;
+    if (timeout) dev->pcie_timeout_status = "verified";
+    return 0;
+}
+
+static inline int pcie_capability_set_word(struct pci_dev *dev, int pos, u16 set)
+{
+    return rtw88_pcie_update_word(dev, pos, 0, set);
+}
+
+static inline int pcie_capability_clear_word(struct pci_dev *dev, int pos, u16 clear)
+{
+    return rtw88_pcie_update_word(dev, pos, clear, 0);
 }
 
 static inline void *pci_ioremap_bar(struct pci_dev *dev, int bar)
@@ -319,12 +404,6 @@ static inline struct pci_dev *pci_upstream_bridge(struct pci_dev *dev)
 {
     (void)dev;
     return NULL;
-}
-
-/* pcie_capability_read_word — read a PCIe capability register word */
-static inline int pcie_capability_read_word(struct pci_dev *dev, int pos, u16 *val)
-{
-    return pci_read_config_word(dev, pos, val);
 }
 
 /* to_pci_dev — cast a struct device * to struct pci_dev * */

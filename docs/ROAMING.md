@@ -1,4 +1,4 @@
-# Roaming in AirPort-RTW 1.4.0 Beta 2
+# Roaming in AirPort-RTW 1.4.0 Beta 3
 
 Roaming means switching between access points on the same Wi-Fi network.
 For example, your laptop can move from one repeater to another as you walk
@@ -52,7 +52,7 @@ Open Terminal and run:
 ioreg -r -c AirPortRTW -l | grep DriverBuild
 ```
 
-For this beta, the result should show `1.4.0-beta.2`.
+For this beta, the result should show `1.4.0-beta.3`.
 
 ## Try roaming
 
@@ -72,7 +72,7 @@ running, and whether Internet access recovered. Include your card, macOS
 version and loaded driver build. Remove private information from any logs
 or screenshots before sharing them.
 
-## Measure a switch in Beta 2
+## Measure a switch
 
 Keep incoming traffic active as you move between access points. Compare the
 following values before and after the walk. Counters start when the driver loads.
@@ -101,15 +101,15 @@ time without traffic. They reflect delivery at the driver, so also check packet
 loss and reachability. Local WPA2 key readiness records M4 submission and
 cannot confirm the AP accepted it.
 
-The WPA2-Personal path already reused its PMK. Beta 2 rechecks the station
-address, network name, target BSSID and security profile before reusing it.
+Before reusing a WPA2-Personal PMK, the driver rechecks the station
+address, network name, target BSSID and security profile.
 The temporary copy is limited to one switch and one possible return, with a
 30-second reuse limit. The four-way handshake remains required. No keys are
 shared across profiles or persisted. WPA3 continues to use fresh SAE.
 
 ## What 802.11k and 802.11v add
 
-**802.11k** lets the driver request a list of nearby access points. Supported
+**802.11k** lets the driver request a list of nearby access points.
 The first automatic search can use up to four distinct, enabled channels
 from reports younger than 30 seconds. A switch still needs a compatible AP
 observed during that scan. If the link is weak or no usable AP is available,

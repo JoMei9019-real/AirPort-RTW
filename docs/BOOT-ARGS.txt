@@ -1,8 +1,8 @@
-AirPort-RTW 1.4.0 Beta 2 - supported boot arguments
-==========================================
+AirPort-RTW 1.4.0 Beta 3 - supported boot arguments
+===================================================
 
 No AirPort-RTW boot argument is required for normal use.
-These are the five driver-specific arguments read by this kext.
+These are the six driver-specific arguments read by this kext.
 
 How to use them
 ---------------
@@ -11,8 +11,22 @@ Go to NVRAM > Add > 7C436110-AB2A-4BBB-A880-FE41995C9F82 > boot-args.
 Append the desired argument, separated from your existing arguments by a
 space. Save and restart. Keep your existing boot arguments.
 To undo a change, remove that argument and restart.
-Use the spelling shown below; the four switches take no value. The optional
+Use the spelling shown below. The five switches take no value. The optional
 country argument takes a two-letter code, such as rtwcc=DE for Germany.
+
+-rtwwatchdog
+  Starts the diagnostic watchdog when the driver loads (default off).
+  It observes the connection and records warnings. It never resets Wi-Fi.
+  Keep the included rtw-watchdog program on macOS, outside the EFI.
+  From the extracted folder in Terminal, run one of these commands.
+    ./rtw-watchdog status     Show mode, current state and last warning.
+    sudo ./rtw-watchdog on    Start monitoring without a reboot.
+    sudo ./rtw-watchdog off   Stop monitoring and keep warning history.
+    sudo ./rtw-watchdog reset Clear watchdog history and restart sampling
+                              if already enabled. Wi-Fi stays connected.
+  Runtime changes last until the next driver load. The boot argument
+  determines the initial state on each boot. No administrator access
+  is needed to read status.
 
 -rtwnoautoroam
   Turns off automatic AP switching. Normal Wi-Fi connections still work.
@@ -33,7 +47,7 @@ country argument takes a two-letter code, such as rtwcc=DE for Germany.
   Default: use the driver's normal scan selection and fallback.
 
 -rtwnoawdlhop
-  AWDL off-channel hopping is disabled by default in 1.4.0 Beta 2,
+  AWDL off-channel hopping is disabled by default in 1.4.0 Beta 3,
   including during idle discovery. Existing configurations may keep this
   argument. Same-channel AWDL, ordinary Wi-Fi and roaming remain available.
   AirDrop and full Continuity are not supported by this release.

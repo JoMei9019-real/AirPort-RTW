@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package the verified kext with boot arguments and notices inside the bundle."""
+"""Package the verified beta kext, watchdog CLI and boot arguments."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -13,7 +13,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = '1.4.0'
-BUILD = VERSION + '-beta.2'
+BETA = 3
+BUILD = f'{VERSION}-beta.{BETA}'
 NOTICES = {
     'LICENSE': 'GPL-2.0.txt',
     'NOTICE.md': 'NOTICE.md',
@@ -28,12 +29,12 @@ def verify(path):
         assert archive.testzip() is None, 'Damaged release ZIP'
         names = archive.namelist()
         assert len(names) == len(set(names)), 'Duplicate archive entry'
-        assert {name.split('/')[0] for name in names} == {'AirPortRTW.kext', 'BOOT-ARGS.txt'}
+        assert {name.split('/')[0] for name in names} == {'AirPortRTW.kext', 'BOOT-ARGS.txt', 'rtw-watchdog'}
         assert all(not name.startswith('/') and '..' not in name.split('/') for name in names)
         assert not any(name.lower().endswith(('.zip', '.tar', '.gz')) for name in names)
         info = plistlib.loads(archive.read('AirPortRTW.kext/Contents/Info.plist'))
         assert info['CFBundleVersion'] == info['CFBundleShortVersionString'] == VERSION
-        assert info['CFBundleGetInfoString'] == f'AirPortRTW {VERSION} Beta 2'
+        assert info['CFBundleGetInfoString'] == f'AirPortRTW {VERSION} Beta {BETA}'
         binary_name = 'AirPortRTW.kext/Contents/MacOS/AirPortRTW'
         binary = archive.read(binary_name)
         assert struct.unpack_from('<II', binary) == (0xfeedfacf, 0x1000007), 'Expected thin x86_64 Mach-O'
@@ -44,18 +45,27 @@ def verify(path):
         for key in (b'ROAM_K_HINT_SCANS', b'ROAM_V_ACK_MS', b'ROAM_PMK_REUSES',
                     b'ROAM_LAST_KEY_US', b'ROAM_LAST_RX_US', b'ROAM_LAST_RX_GAP_US'):
             assert key in binary, key
+        for key in (b'-rtwwatchdog', b'RTWWatchdogCommand', b'WATCHDOG_ENABLED',
+                    b'WATCHDOG_DIAGNOSTICS', b'WATCHDOG_LAST_REASON', b'WATCHDOG_ALERTS',
+                    b'PCIE_CAP_OFFSET', b'PCIE_LINK_CONTROL_VALID', b'PCIE_TIMEOUT_STATUS'):
+            assert key in binary, key
+        tool = archive.read('rtw-watchdog')
+        assert struct.unpack_from('<I I 4x I', tool) == (0xfeedfacf, 0x1000007, 2)
+        assert info['CFBundleGetInfoString'].encode() in tool
+        assert b'RTWWatchdogCommand' in tool and b'WATCHDOG_DIAGNOSTICS' in tool
+        assert archive.getinfo('rtw-watchdog').external_attr >> 16 & 0o111
         for key in (b'TX_QUEUE_CAPACITY_TARGET', b'TX_QUEUE_PEAK', b'TX_GATE_DEPTH_CHECKS', b'TX_START_CALLS'):
             assert key in binary, key
         assert archive.getinfo(binary_name).external_attr >> 16 & 0o111, 'Missing executable mode'
         for name in NOTICES.values():
             assert archive.read('AirPortRTW.kext/Contents/Resources/Notices/' + name)
         boot_args = archive.read('BOOT-ARGS.txt').decode('utf-8')
-        assert boot_args.startswith(f'AirPort-RTW {VERSION} Beta 2 - ')
+        assert boot_args.startswith(f'AirPort-RTW {VERSION} Beta {BETA} - ')
         source = (ROOT / 'src/kext/AirPortRTW.cpp').read_text()
         parsed = set(re.findall(r'PE_parse_boot_argn\("([^"]+)"', source))
         documented = set(re.findall(r'^(-?rtw[a-z0-9]+)$', boot_args, re.M))
-        assert parsed == documented and len(parsed) == 5, (parsed, documented)
-    print('PASS: release ZIP contains only AirPortRTW.kext and BOOT-ARGS.txt; version, architecture, modes, notices and all five arguments verified')
+        assert parsed == documented and len(parsed) == 6, (parsed, documented)
+    print('PASS: verified beta kext, CLI, architecture, permissions, notices and all six arguments')
 
 
 def package(kext, output):
@@ -70,6 +80,7 @@ def package(kext, output):
         for source, name in NOTICES.items():
             shutil.copyfile(ROOT / source, notices / name)
         shutil.copyfile(ROOT / 'docs/BOOT-ARGS.txt', stage / 'BOOT-ARGS.txt')
+        shutil.copyfile(kext.parent / 'rtw-watchdog', stage / 'rtw-watchdog')
         with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
             for file in sorted(stage.rglob('*')):
                 if not file.is_file():
@@ -78,7 +89,7 @@ def package(kext, output):
                 name = file.relative_to(stage).as_posix()
                 entry = zipfile.ZipInfo(name)
                 entry.create_system = 3
-                mode = 0o755 if name == 'AirPortRTW.kext/Contents/MacOS/AirPortRTW' else 0o644
+                mode = 0o755 if name in ('AirPortRTW.kext/Contents/MacOS/AirPortRTW', 'rtw-watchdog') else 0o644
                 entry.external_attr = (stat.S_IFREG | mode) << 16
                 archive.writestr(entry, file.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
     verify(output)
