@@ -1,13 +1,17 @@
-# AirPort-RTW 1.3.1
+# AirPort-RTW 1.3.2
 
-A Wi-Fi driver for supported Realtek PCIe cards on x86_64 Hackintosh systems.
-It works with the normal macOS Wi-Fi menu.
+AirPort-RTW lets you use the macOS Wi-Fi menu with supported Realtek PCIe
+cards on x86_64 Hackintosh systems.
 
-**Version 1.3.1 improves packet handling during large downloads and reuses memory buffers.**
-
-[Download 1.3.1](https://github.com/JoMei9019-real/AirPort-RTW/releases/tag/v1.3.1)
+**[Download AirPortRTW-1.3.2.zip](https://github.com/JoMei9019-real/AirPort-RTW/releases/download/v1.3.2/AirPortRTW-1.3.2.zip)**
 · [Installation guide](docs/INSTALLATION.md)
-· [Release notes](RELEASE_1_3_1.md)
+· [Release notes](RELEASE_1_3_2.md)
+
+Version 1.3.2 fixes PCIe register access and timer cancellation, updates
+how the driver queues outgoing traffic and improves scanning for hidden
+networks. It also reduces background scans on a strong 5 GHz connection.
+The optional [Wi-Fi watchdog](docs/WATCHDOG.md) records possible stalls.
+It starts disabled and never restarts Wi-Fi.
 
 ## What it does
 
@@ -33,7 +37,7 @@ with more routers. A router showing “11k” or “11v” does not confirm ever
 | RTL8821CE | `10ec:c821`, `10ec:b821` | Supported |
 | RTL8822BE | `10ec:b822` | Supported |
 | RTL8822CE | `10ec:c822`, `10ec:c82f` | Supported |
-| RTL8814AE | `10ec:8813` | Experimental; needs hardware testing |
+| RTL8814AE | `10ec:8813` | Experimental, needs hardware testing |
 
 RTL8812AE, USB and SDIO adapters are not supported. A listed card does not
 guarantee compatibility with every laptop or EFI configuration.
@@ -41,9 +45,9 @@ guarantee compatibility with every laptop or EFI configuration.
 ## Install or update
 
 1. Back up your working EFI folder and keep a way to restore it.
-2. Download **AirPortRTW-1.3.1.zip** from the release page and extract it.
-   The ZIP contains the kext and `BOOT-ARGS.txt`. Guides are available online.
-   The “Source code” downloads do not contain a ready-to-use driver.
+2. Extract **AirPortRTW-1.3.2.zip**. Keep `BOOT-ARGS.txt` and the optional
+   `rtw-watchdog` program on macOS. Only the kext goes into the EFI.
+   GitHub’s “Source code” downloads do not contain a ready-to-use driver.
 3. Follow the [installation guide](docs/INSTALLATION.md) for your macOS version.
    Ventura uses the system Wi-Fi components. Sonoma, Sequoia and Tahoe need
    additional compatible legacy Wi-Fi components.
@@ -54,15 +58,42 @@ guarantee compatibility with every laptop or EFI configuration.
 If AirPortRTW already works on your current macOS version, replace its kext
 and keep your working dependencies.
 
-To check which build is loaded, run this in Terminal:
+## Check the loaded driver
+
+After restarting, run this command in Terminal. `DriverBuild` should be `1.3.2`.
 
 ```sh
-ioreg -r -c AirPortRTW -l | grep DriverBuild
+ioreg -r -c AirPortRTW -l -w0 | grep -E '"(DriverBuild|PCIE_CAP_OFFSET|PCIE_LINK_CONTROL_VALID|PCIE_TIMEOUT_STATUS)"'
 ```
 
-For this release, the result should show `1.3.1`.
+The capability offset depends on the device. A valid Link Control read shows
+`PCIE_LINK_CONTROL_VALID = Yes`. The timeout status describes the initial probe.
+
+| Status | Meaning |
+| --- | --- |
+| `verified` or `already-set` | The requested setting was read back successfully or was already in place. |
+| `unsupported` | The card did not advertise support. The driver skipped the write. |
+| `not-requested` | The core did not request the change. This is expected on other chips. |
+| `unavailable`, `write-failed` or `readback-failed` | The driver could not access the setting or confirm the change. Include the output in a test report. |
+
+## Watchdog diagnostics
+
+In Terminal, change to the extracted folder. Run each command separately.
+
+| When | Command |
+| --- | --- |
+| Before the test | `sudo ./rtw-watchdog on` |
+| Check for `state=observing`, then check again during the stall | `./rtw-watchdog status` |
+| After saving the results | `sudo ./rtw-watchdog off` |
+
+To start monitoring at boot, add `-rtwwatchdog` to your OpenCore boot arguments.
+See the [watchdog guide](docs/WATCHDOG.md) for thresholds and limitations.
 
 ## Bluetooth on macOS Tahoe 26.7.5
+
+If you use `RealtekBluetoothFirmware`, check its version first. On one
+RTL8821CE system, Bluetooth worked again after updating that separate kext.
+Bluetooth audio during heavy Wi-Fi traffic still needs testing.
 
 If Bluetooth switches itself off after an update, see
 [Emilelu’s BlueToolFixup-Fix26 2.7.3 release](https://github.com/Emilelu/BlueToolFixup-Fix26/releases/tag/v2.7.3-fix26)
@@ -94,13 +125,13 @@ Automatic roaming is enabled by default. To turn it off, add
 **`-rtwnoautoroam`** to **NVRAM → Add → 7C436110-AB2A-4BBB-A880-FE41995C9F82 → boot-args**
 in your OpenCore `config.plist`, keeping your existing arguments, then restart.
 Remove this argument and restart to enable automatic roaming again.
-All four supported driver arguments are listed in [BOOT-ARGS.txt](docs/BOOT-ARGS.txt).
+All six supported driver arguments are listed in [BOOT-ARGS.txt](docs/BOOT-ARGS.txt).
 
 ## Known limitations
 
 - On some starts, a transition network may connect using **WPA2 first**.
   Disconnecting and reconnecting has selected WPA3 in the reported case.
-  Other starts used WPA3 directly; the cause remains under investigation.
+  Other starts used WPA3 directly. The cause remains under investigation.
 - Some WPA3 attempts may receive an SAE rejection before a later attempt
   succeeds. A WPA3 guest network also failed to obtain an IP address in one
   setup. These separate issues remain open.
@@ -122,10 +153,10 @@ and details about what has been tested.
 
 When [reporting a problem](https://github.com/JoMei9019-real/AirPort-RTW/issues),
 include your Wi-Fi card, macOS version, loaded build, and steps to reproduce it.
-Logs help; remove private information before sharing them.
+Remove private information before sharing logs.
 
-Developers can use the [build guide](docs/BUILDING.md). Development continues
-on `1.0.0-beta`; use a published release for normal installation.
+Developers can use the [build guide](docs/BUILDING.md). For normal installation,
+use the [latest release](https://github.com/JoMei9019-real/AirPort-RTW/releases/latest).
 
 AirPort-RTW builds on Feixiao's rtw88 macOS port and native IO80211 work from
 the RTL88WiFi / AirPort_RTW88 projects. See [NOTICE.md](NOTICE.md) and the

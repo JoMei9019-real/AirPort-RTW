@@ -149,11 +149,29 @@ int main(){
  assert(auth(1,512,0,e.data(),e.size())==Auth::Invalid);
  for(size_t n=0;n<e.size();++n)assert(!selectedDot1x(e.data(),n));
  auto bad=e;bad[20]=0x40;assert(!selectedDot1x(bad.data(),bad.size()));
- bad=e;bad[20]=0x80;assert(!selectedDot1x(bad.data(),bad.size()));
- bad=e;bad[7]=2;assert(!selectedDot1x(bad.data(),bad.size()));
+ auto mfpcEnt=e;mfpcEnt[20]=0x80;assert(selectedDot1x(mfpcEnt.data(),mfpcEnt.size()));
+ auto tkipGroupEnt=e;tkipGroupEnt[7]=2;assert(selectedDot1x(tkipGroupEnt.data(),tkipGroupEnt.size()));
+ auto pureTkipEnt=tkipGroupEnt;pureTkipEnt[13]=2;assert(!selectedDot1x(pureTkipEnt.data(),pureTkipEnt.size()));
+ // Mixed CCMP+TKIP pairwise WPA2-PSK & FT-PSK mesh routers allowed; SAE/OWE/MFPR=1 still rejected.
+ std::vector<uint8_t> mixedPsk={48,24,1,0,0,15,172,2,2,0,0,15,172,4,0,15,172,2,1,0,0,15,172,2,0,0};
+ assert(pskOnly(mixedPsk.data(),mixedPsk.size()));
+ std::vector<uint8_t> ftPsk={48,24,1,0,0,15,172,4,1,0,0,15,172,4,2,0,0,15,172,2,0,15,172,4,0,0};
+ assert(pskOnly(ftPsk.data(),ftPsk.size()));
+ std::vector<uint8_t> ftEnt={48,24,1,0,0,15,172,4,1,0,0,15,172,4,2,0,0,15,172,1,0,15,172,3,0x80,0};
+ assert(selectedDot1x(ftEnt.data(),ftEnt.size()));
+ uint8_t picked[22]={};
+ assert(selectEnterpriseIE(ftEnt.data(),ftEnt.size(),picked));
+ assert(selectedDot1x(picked,sizeof(picked)) && picked[14]==1 && picked[19]==1 && !picked[20]);
+ ftEnt[7]=2;assert(selectEnterpriseIE(ftEnt.data(),ftEnt.size(),picked) && picked[7]==2);
+ ftEnt[24]=0xc0;assert(!selectEnterpriseIE(ftEnt.data(),ftEnt.size(),picked));
+ assert(!selectEnterpriseIE(ftPsk.data(),ftPsk.size(),picked));
+ std::vector<uint8_t> sha256Ent={48,24,1,0,0,15,172,4,1,0,0,15,172,4,2,0,0,15,172,1,0,15,172,5,0,0};
+ assert(selectedDot1x(sha256Ent.data(),sha256Ent.size()));
+ auto other=rsn(0x18);assert(!isOweRsn(other.data(),other.size()));
+ auto owe=rsn(18);assert(isOweRsn(owe.data(),owe.size())&&!pskOnly(owe.data(),owe.size())&&!selectedDot1x(owe.data(),owe.size()));
  bad=e;bad[8]=255;bad[9]=255;assert(!selectedDot1x(bad.data(),bad.size()));
  bad=e;bad[14]=0;assert(!selectedDot1x(bad.data(),bad.size()));
- for(uint8_t akm:{uint8_t(3),uint8_t(5),uint8_t(8),uint8_t(12)}){bad=rsn(akm);assert(!selectedDot1x(bad.data(),bad.size()));}
+ for(uint8_t akm:{uint8_t(3),uint8_t(5),uint8_t(8),uint8_t(12),uint8_t(18),uint8_t(0x18)}){bad=rsn(akm);assert(!selectedDot1x(bad.data(),bad.size()));}
  // Deterministic malformed RSN input under sanitizers, exact allocation sizes.
  uint32_t rand=0x1248a;
  for(unsigned i=0;i<40000;i++){

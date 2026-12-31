@@ -42,6 +42,7 @@ struct Interface{AirPortRTW*owner=nullptr;bool up=false;std::vector<unsigned>eve
  void setLinkQualityMetric(int){}void postMessage(unsigned);
 };
 struct AirPortRTW:IO80211Controller{
+ uint32_t _watchdogLinkEpoch=0;
  bool _shutdown=false,_linkUp=false,_assocDoneReported=false,_staIdentityUp=false;unsigned _staIdentityEventPosts=0;
  Gate gate;Backend backend;Backend*_ieee80211=&backend;Interface interface;Interface*_netif=&interface;
  AirPortRTW(){gate.owner=this;interface.owner=this;}

@@ -24,16 +24,34 @@ void rtw_rx_query_rx_desc(struct rtw_dev *dev, void *desc,
     rtw88_rx_security_status(&status->flag, stat->crc_err, stat->icv_err,
                             stat->decrypted, cipher);
 
-    if (dev->chip->id != RTW_CHIP_TYPE_8821C || !stat->phy_status ||
+    if ((dev->chip->id != RTW_CHIP_TYPE_8821C &&
+         dev->chip->id != RTW_CHIP_TYPE_8822C &&
+         dev->chip->id != RTW_CHIP_TYPE_8822B) || !stat->phy_status ||
         stat->crc_err || stat->icv_err || status->signal >= 0)
         return;
 
-    /* GET_PHY_STAT_P1_RXSNR_A reads the low byte of PHY-status word 6.
-     * Use a byte read because descriptor shift can leave the word unaligned. */
+    /* GET_PHY_STAT_P1_RXSNR_A (byte 0) and RXSNR_B (byte 1) of PHY-status
+     * word 6 are identical across RTL8821C, RTL8822B, and RTL8822C (0.5 dB/LSB).
+     * Use byte reads because descriptor shift can leave the word unaligned. */
     enum { snr_offset = 6 * sizeof(__le32) };
     if (stat->drv_info_sz <= snr_offset)
         return;
     const u8 *phy = (const u8 *)desc + dev->chip->rx_pkt_desc_sz + stat->shift;
-    if ((phy[0] & 0x0f) == 1 && phy[snr_offset] > 0 && phy[snr_offset] <= 100)
-        status->rtw_snr_half_db = phy[snr_offset];
+    if ((phy[0] & 0x0f) != 1)
+        return;
+    const u8 snr_a = phy[snr_offset];
+    if (dev->chip->id == RTW_CHIP_TYPE_8822C || dev->chip->id == RTW_CHIP_TYPE_8822B) {
+        const int ok_a = snr_a > 0 && snr_a <= 100;
+        const int has_b = stat->drv_info_sz > snr_offset + 1;
+        const u8 snr_b = has_b ? phy[snr_offset + 1] : 0;
+        const int ok_b = has_b && snr_b > 0 && snr_b <= 100;
+        if (ok_a && ok_b)
+            status->rtw_snr_half_db = (u8)((snr_a + snr_b) / 2);
+        else if (ok_a)
+            status->rtw_snr_half_db = snr_a;
+        else if (ok_b)
+            status->rtw_snr_half_db = snr_b;
+    } else if (snr_a > 0 && snr_a <= 100) {
+        status->rtw_snr_half_db = snr_a;
+    }
 }

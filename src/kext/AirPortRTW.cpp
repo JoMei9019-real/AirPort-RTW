@@ -36,21 +36,21 @@ extern "C" void rtw88_trigger_interrupt(void);  /* esta si es la unica con exter
 
 #define super IO80211Controller
 
-/* Keep the same BE reserve for individual submissions. Once stalled, allow
- * the family queue to drain after one 32-descriptor batch of headroom is
- * available, without waiting for another full pull from the network stack. */
-static constexpr unsigned int kRTW88TxStallAvail  = 96;
-static constexpr unsigned int kRTW88TxResumeAvail = 128;
+/* Keep a 32-slot BE reserve for concurrent management/action submissions.
+ * Once stalled, resume after one 32-descriptor batch of headroom returns
+ * (64 free), keeping 223/255 slots active instead of stalling at 159/255. */
+static constexpr unsigned int kRTW88TxStallAvail  = 32;
+static constexpr unsigned int kRTW88TxResumeAvail = 64;
 
 /* All four access categories currently share the BE ring. Budget a full
- * pull before handing work to IO80211. Leave excess packets in ifnet where
- * flow control is still possible. The per-packet guard also covers pushes
- * which bypass outputStart() and concurrent management submissions. */
+ * pull before handing work to IO80211. On Sonoma where outputStart() is
+ * bypassed, a 2048-slot family queue absorbs TCP upload bursts during
+ * brief stalls and scans without dropping frames prematurely. */
 static constexpr UInt32 kRTW88DataQueueDepth = 16;
 static constexpr UInt32 kRTW88TxPullAvail   = kRTW88TxStallAvail + 4 * kRTW88DataQueueDepth;
 static constexpr UInt32 kRTW88TxQueueHigh    = 128;
 static constexpr UInt32 kRTW88TxQueueLow     = 64;
-static constexpr UInt32 kRTW88TxQueueCapacity = 1024;
+static constexpr UInt32 kRTW88TxQueueCapacity = 2048;
 static_assert(kRTW88TxStallAvail < kRTW88TxResumeAvail &&
               kRTW88TxResumeAvail <= kRTW88TxPullAvail && kRTW88TxPullAvail <= 255,
               "BE wake thresholds must be reachable and ordered");
@@ -153,7 +153,8 @@ bool AirPortRTW::start(IOService *provider)
     setProperty("STA_V19_DARWIN_ENOTSUP_FIX", kOSBooleanTrue);
     setProperty("STA_V20_POWERSAVE_PREFLIGHT_FIX", kOSBooleanTrue);
     IOLog("AirPortRTW: start\n");
-    setProperty("DriverBuild", "1.3.1");
+    setProperty("DriverBuild", "1.3.2");
+    setProperty("AUTH_CAPS_SUMMARY", "open,wpa2-psk,wpa2-psk-mixed,wpa2-enterprise,wpa2-ent-mfpc,wpa3-sae,wpa3-sae-h2e,wpa3-transition,pmf-bip");
     setProperty("RX_DEFER_MODE", "controller-workloop");
     _pciDev = OSDynamicCast(IOPCIDevice, provider);
     if (!_pciDev) {
@@ -252,6 +253,10 @@ bool AirPortRTW::start(IOService *provider)
     const bool switchEnabled=switching && switching->isTrue();
     _ieee80211->setRoamSwitchEnabled(switchEnabled);
     OSBoolean *automatic=OSDynamicCast(OSBoolean,getProperty("RoamingAutoEnabled"));
+    int watchdogArg = 0;
+    _watchdogBoot = PE_parse_boot_argn("-rtwwatchdog", &watchdogArg, sizeof(watchdogArg));
+    _watchdog.setEnabled(_watchdogBoot);
+    publishWatchdog();
     int noAutoRoam=0;
     int saeSoftware=0,softwareScan=0;
     _ieee80211->setSAESoftwareCCMP(PE_parse_boot_argn("-rtwsaeswccmp",&saeSoftware,sizeof(saeSoftware)));
@@ -261,7 +266,7 @@ bool AirPortRTW::start(IOService *provider)
     setProperty("ROAM_AUTO_DISABLED_BY_BOOT_ARG",autoDisabled?kOSBooleanTrue:kOSBooleanFalse);
     int noAWDLHop=0;
     const bool noHopBootArg = PE_parse_boot_argn("-rtwnoawdlhop",&noAWDLHop,sizeof(noAWDLHop));
-    // The 1.3.1 line keeps AWDL on the current radio channel by default.
+    // The 1.3.2 line keeps AWDL on the current radio channel by default.
     _ieee80211->setAWDLHopsDisabled(true);
     setProperty("AWDL_HOPS_DISABLED_BY_BOOT_ARG",noHopBootArg?kOSBooleanTrue:kOSBooleanFalse);
     setProperty("ROAM_SWITCH_ENABLED",switchEnabled?kOSBooleanTrue:kOSBooleanFalse);
@@ -272,6 +277,20 @@ bool AirPortRTW::start(IOService *provider)
         return failStart(provider, "IEEE80211 start failed");
     }
     _ieeeStarted = true;
+    // Report the probe result without extra register reads on the periodic timer.
+    setProperty("PCIE_CAP_OFFSET", uint64_t(_compatPciDev->pcie_cap_offset), 32);
+    setProperty("PCIE_LINK_CONTROL_VALID",
+                _compatPciDev->pcie_link_control_valid ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("PCIE_TIMEOUT_STATUS", _compatPciDev->pcie_timeout_status ?
+                _compatPciDev->pcie_timeout_status : "not-requested");
+    {
+        char ccArg[8] = {};
+        char parsedCc[2] = {'Z', 'Z'};
+        if (PE_parse_boot_argn("rtwcc", ccArg, sizeof(ccArg)))
+            RTW88Regd::parseBootArgAlpha2(ccArg, parsedCc);
+        if (updateCountry(parsedCc) != kIOReturnSuccess)
+            return failStart(provider, "channel policy initialization failed");
+    }
 
     _awdlManager = new RTW88AWDLManager;
     if (!_awdlManager || !_awdlManager->init(_ieee80211, _workLoop, this, &AirPortRTW::awdlTimerFired))
@@ -337,7 +356,7 @@ bool AirPortRTW::start(IOService *provider)
     if(_btmTimer && _workLoop->addEventSource(_btmTimer)!=kIOReturnSuccess) {
         _btmTimer->release();_btmTimer=nullptr;
     }
-    IOLog("AirPortRTW: 1.3.1 WPA3-Personal\n");
+    IOLog("AirPortRTW: 1.3.2 WPA3-Personal\n");
     IOLog("AirPortRTW: device started successfully\n");
     return true;
 }
@@ -425,8 +444,10 @@ void AirPortRTW::diagnosticsTimerFired(OSObject *owner, IOTimerEventSource *time
         self->setProperty("TX_STALL_RING", backend->txEventCount(RTW88Lifecycle::StallRing), 32);
         self->setProperty("TX_STALL_RECOVERIES", backend->txEventCount(RTW88Lifecycle::StallRecovered), 32);
         self->setProperty("TX_QUEUE_RESUMES", backend->txEventCount(RTW88Lifecycle::QueueResumes), 32);
+        self->publishLinkAndCoexTelemetry();
         self->setProperty("TX_START_CALLS", backend->txEventCount(RTW88Lifecycle::StartCalls), 32);
-        self->setProperty("TX_SUBMITTED", backend->txEventCount(RTW88Lifecycle::Submitted), 32);
+        const uint32_t submitted = backend->txEventCount(RTW88Lifecycle::Submitted);
+        self->setProperty("TX_SUBMITTED", submitted, 32);
         self->setProperty("TX_STALL_SCAN", backend->txEventCount(RTW88Lifecycle::StallScan), 32);
         self->setProperty("TX_STALL_AWDL", backend->txEventCount(RTW88Lifecycle::StallAWDL), 32);
         self->setProperty("TX_GATE_RING_CHECKS", backend->txEventCount(RTW88Lifecycle::GateRingChecks), 32);
@@ -435,7 +456,8 @@ void AirPortRTW::diagnosticsTimerFired(OSObject *owner, IOTimerEventSource *time
         self->setProperty("TX_DROP_DMA_MAP", dmaDrops, 32);
         self->setProperty("TX_DROP_HCI", hciDrops, 32);
         self->setProperty("TX_DROP_ENCAP", backend->txEventCount(RTW88Lifecycle::DropEncap), 32);
-        self->setProperty("TX_BE_AVAIL", rtw88_be_tx_avail(), 32);
+        const uint32_t beAvail = rtw88_be_tx_avail();
+        self->setProperty("TX_BE_AVAIL", beAvail, 32);
         uint32_t gates = __atomic_load_n(&self->_txGateCount, __ATOMIC_RELAXED);
         self->setProperty("TX_GATE_COUNT", gates, 32);
         bool toRing = !self->_diagRingPrimed || stalled || backlog ||
@@ -488,14 +510,40 @@ void AirPortRTW::diagnosticsTimerFired(OSObject *owner, IOTimerEventSource *time
         self->_diagLastVisible = visible;
         self->_diagLastAgg = agg;
         self->_diagLastStalled = stalled;
+        // Observe the same counters already sampled for diagnostics. Keep
+        // the existing queue maintenance independent of the watchdog.
+        if (self->_watchdog.enabled) {
+            RTW88Watchdog::Sample sample;
+            sample.nowMs = nowNs / 1000000ULL;
+            sample.eligible = self->roamingActionsAllowed() &&
+                self->_pmPowerState == kRTW88PowerStateOn && backend->watchdogLinkReady();
+            sample.link = __atomic_load_n(&self->_watchdogLinkEpoch, __ATOMIC_RELAXED);
+            sample.scan = backend->scanGeneration();
+            sample.tx = submitted;
+            sample.rx = backend->receivedFrameCount();
+            sample.delivered = backend->dataRxDelivered();
+            sample.stalled = stalled;
+            sample.available = beAvail;
+            sample.posted = posted;
+            sample.reclaimed = reclaimed;
+            if (self->_watchdog.sample(sample)) {
+                IOLog("rtw88: WATCHDOG diagnostic reason=%s uptime_ms=%llu tx=%u rx=%u data=%u avail=%u posted=%llu reclaimed=%llu\n",
+                      RTW88Watchdog::name(self->_watchdog.last), (unsigned long long)sample.nowMs,
+                      sample.tx, sample.rx, sample.delivered, sample.available,
+                      (unsigned long long)posted, (unsigned long long)reclaimed);
+            }
+        }
         /* Safety net: a queue flushed without outputPacket() calls, or a ring
          * reclaimed without a TX-resume callback, must not leave the IO80211
          * queue stalled or the ifnet output thread waiting on a gate signal. */
         self->releaseTxStall();
         self->kickGatedOutput();
         rtw88_debug_dump_tx_state_to(toRing);
+    } else if (self->_watchdog.enabled) {
+        self->_watchdog.pause();
     }
     __atomic_store_n(&self->_diagnosticsInHardware, false, __ATOMIC_SEQ_CST);
+    if (self->_watchdog.enabled) self->publishWatchdog();
     uint64_t bytes = 0;
     uint32_t n = rtw88_copy_log(self->_diagnosticsBuffer, 32768, &bytes);
     self->setProperty("DiagnosticLog", self->_diagnosticsBuffer);
@@ -569,9 +617,73 @@ void AirPortRTW::publishRoamDiagnostics()
     setProperty("DiagnosticLogSnapshotLength",uint64_t(length),32);
 }
 
+// Use a private, single-key dictionary so a diagnostics request can never
+// also perform a join, roam or radio operation. No secrets go into properties.
+IOReturn AirPortRTW::watchdogControl(OSDictionary *dict)
+{
+    if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
+        return kIOReturnNotPrivileged;
+    if (!dict || dict->getCount() != 1) return kIOReturnBadArgument;
+    auto *value = OSDynamicCast(OSString, dict->getObject("RTWWatchdogCommand"));
+    if (!value) return kIOReturnBadArgument;
+    enum class Command { On, Off, Reset };
+    Command command;
+    if (value->isEqualTo("on")) command = Command::On;
+    else if (value->isEqualTo("off")) command = Command::Off;
+    else if (value->isEqualTo("reset")) command = Command::Reset;
+    else return kIOReturnBadArgument;
+    if (!_workLoop || !_diagnosticsTimer) return kIOReturnNotReady;
+    return _workLoop->runAction([](OSObject *owner, void *context, void *, void *, void *) -> IOReturn {
+        auto *self = static_cast<AirPortRTW *>(owner);
+        if (__atomic_load_n(&self->_shutdown, __ATOMIC_ACQUIRE) || !self->_diagnosticsTimer)
+            return kIOReturnNotReady;
+        const Command request = *static_cast<const Command *>(context);
+        if (request == Command::Reset) self->_watchdog.reset();
+        else self->_watchdog.setEnabled(request == Command::On);
+        self->publishWatchdog();
+        return kIOReturnSuccess;
+    }, this, &command);
+}
+
+void AirPortRTW::publishWatchdog()
+{
+    const auto &m = _watchdog;
+    const auto &e = m.e;
+    const char *mode = m.enabled ? "diagnostic" : "off";
+    setProperty("WATCHDOG_ENABLED", m.enabled ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("WATCHDOG_BOOT_ENABLED", _watchdogBoot ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("WATCHDOG_MODE", mode);
+    setProperty("WATCHDOG_STATE", m.state());
+    setProperty("WATCHDOG_SAMPLES", m.samples, 64);
+    setProperty("WATCHDOG_ALERTS", m.alerts, 64);
+    setProperty("WATCHDOG_LAST_REASON", RTW88Watchdog::name(m.last));
+    setProperty("WATCHDOG_LAST_ALERT_MS", m.lastMs, 64);
+    setProperty("WATCHDOG_ELIGIBLE_AGE_MS", e.age(), 64);
+    setProperty("WATCHDOG_TX_STALL_AGE_MS", e.stallAge(), 64);
+    setProperty("WATCHDOG_RX_SILENCE_AGE_MS", e.silenceAge(), 64);
+    setProperty("WATCHDOG_TX_NO_DELIVERY_AGE_MS", e.noDeliveryAge(), 64);
+    setProperty("WATCHDOG_TX_NO_DELIVERY_FRAMES", e.sent, 64);
+    setProperty("WATCHDOG_RX_DATA_DELIVERED", uint64_t(e.prev.delivered), 32);
+    // One coherent, bounded snapshot for the CLI. This contains no link identifiers.
+    char text[640];
+    const int n = snprintf(text, sizeof(text),
+        "mode=%s boot_enabled=%u state=%s samples=%llu alerts=%llu\n"
+        "last_reason=%s last_alert_uptime_ms=%llu eligible_ms=%llu\n"
+        "tx_stall_ms=%llu rx_silence_ms=%llu tx_no_delivery_ms=%llu tx_no_delivery_frames=%llu\n"
+        "tx_submitted=%u rx_frames=%u rx_data_delivered=%u be_avail=%u be_posted=%llu be_reclaimed=%llu",
+        mode, unsigned(_watchdogBoot), m.state(), (unsigned long long)m.samples,
+        (unsigned long long)m.alerts, RTW88Watchdog::name(m.last), (unsigned long long)m.lastMs,
+        (unsigned long long)e.age(), (unsigned long long)e.stallAge(),
+        (unsigned long long)e.silenceAge(), (unsigned long long)e.noDeliveryAge(),
+        (unsigned long long)e.sent, e.prev.tx, e.prev.rx, e.prev.delivered, e.prev.available,
+        (unsigned long long)e.prev.posted, (unsigned long long)e.prev.reclaimed);
+    if (n > 0 && size_t(n) < sizeof(text)) setProperty("WATCHDOG_DIAGNOSTICS", text);
+}
+
 IOReturn AirPortRTW::setProperties(OSObject *properties)
 {
     auto *dict=OSDynamicCast(OSDictionary,properties);
+    if (dict && dict->getObject("RTWWatchdogCommand")) return watchdogControl(dict);
     if (dict && dict->getObject("WPA3Connect")) {
         if(IOUserClient::clientHasPrivilege(current_task(),kIOClientPrivilegeAdministrator)!=kIOReturnSuccess)
             return kIOReturnNotPrivileged;
@@ -2490,8 +2602,9 @@ __attribute__((__noinline__)) SInt32 AirPortRTW::handleNativeRequest(
 
     case APPLE80211_IOC_SCAN_REQ_MULTIPLE:
         /* Ventura may use the multi-SSID scan request even when one network is
-         * requested.  The Realtek backend scans the full channel set, so the
-         * request filters are advisory for now. */
+         * requested.  The Realtek backend scans active channels for an explicit
+         * single-SSID connected directed join (hidden AP lookup) and satisfies
+         * ordinary connected background scans from the BSS cache. */
         if (!isSet) return kIOReturnUnsupported;
         /* CoreWiFi can submit another scan while the hardware scan is still
          * running.  Do not surface EBUSY: keep the active scan and let its
@@ -2501,26 +2614,46 @@ __attribute__((__noinline__)) SInt32 AirPortRTW::handleNativeRequest(
             return kIOReturnSuccess;
         }
         {
+            char ssids[16][33] = {};
+            uint8_t lens[16] = {};
+            uint32_t scount = 0;
+            uint32_t scanType = APPLE80211_SCAN_TYPE_NONE;
+            if (data) {
+                auto *md = static_cast<apple80211_scan_multiple_data *>(data);
+                if (md->version == APPLE80211_VERSION && md->ssid_count <= 16) {
+                    scanType = md->scan_type;
+                    for (uint32_t i = 0; i < md->ssid_count; ++i) {
+                        uint32_t sl = md->ssids[i].ssid_len;
+                        if (sl > 0 && sl <= APPLE80211_MAX_SSID_LEN) {
+                            memcpy(ssids[scount], md->ssids[i].ssid_bytes, sl);
+                            lens[scount] = (uint8_t)sl;
+                            scount++;
+                        }
+                    }
+                }
+            }
             RTW88StateResult st = {};
             if (_ieee80211->cmdGetState(&st) == kIOReturnSuccess &&
                 st.state == RTW88_STATE_CONNECTED) {
-                /* Do not channel-hop a live STA.  The manual backend scan
-                 * currently scans the complete channel table rather than the
-                 * CoreWiFi-requested subset, which can keep us off-channel
-                 * long enough for the AP to drop the association.  Satisfy
-                 * connected background scans from the already-maintained BSS
-                 * cache; disconnected scans still perform real RF scanning. */
+                if (scount == 1 && allowConnectedDirectedScan(scanType, scount, "multi")) {
+                    _scanInProgress = true;
+                    _scanCursor = 0;
+                    IOLog("AirPortRTW: connected directed scan from=multi type=%u ssid_len=%u\n",
+                          (unsigned)scanType, (unsigned)lens[0]);
+                    IOReturn ret = _ieee80211->cmdScanDirected(ssids, lens, scount);
+                    if (ret == kIOReturnSuccess) return kIOReturnSuccess;
+                    _scanInProgress = false;
+                }
                 _scanCursor = 0;
                 UInt32 result = 0;
                 kprintf("AirPortRTW: SCAN_REQ_MULTIPLE connected cache-only completion\n");
                 _netif->postMessage(APPLE80211_M_SCAN_DONE, &result, sizeof(result));
                 return kIOReturnSuccess;
             }
-        }
-        _scanInProgress = true;
-        _scanCursor = 0;
-        {
-            IOReturn ret = _ieee80211->cmdScan();
+            _scanInProgress = true;
+            _scanCursor = 0;
+            IOReturn ret = scount ? _ieee80211->cmdScanDirected(ssids, lens, scount)
+                                  : _ieee80211->cmdScan();
             if (ret) _scanInProgress = false;
             return ret;
         }
@@ -2563,6 +2696,35 @@ __attribute__((__noinline__)) SInt32 AirPortRTW::handleNativeRequest(
         if (_ieee80211->copyCurrentBSS(&currentBSS) == kIOReturnSuccess) {
             setProperty("RADIO_PAIRWISE_CIPHER", (uint64_t)currentBSS.cipher, 32);
             setProperty("RADIO_GROUP_CIPHER", (uint64_t)currentBSS.group_cipher, 32);
+            uint32_t ieMask = 0, apVhtW = 0, apVhtSeg0 = 0, apHtSco = 0, apHtStaW = 0;
+            const size_t ieLen = currentBSS.ies_len > sizeof(currentBSS.ies) ?
+                                 sizeof(currentBSS.ies) : currentBSS.ies_len;
+            for (size_t pos = 0; pos + 2 <= ieLen;) {
+                const uint8_t eid = currentBSS.ies[pos];
+                const uint8_t elen = currentBSS.ies[pos + 1];
+                const size_t n = (size_t)elen + 2;
+                if (n > ieLen - pos) break;
+                if (eid == 0 && elen > 0) ieMask |= (1U << 0);
+                else if (eid == 7) ieMask |= (1U << 1);
+                else if (eid == 45) ieMask |= (1U << 2);
+                else if (eid == 48) ieMask |= (1U << 3);
+                else if (eid == 61 && elen >= 2) {
+                    ieMask |= (1U << 4);
+                    apHtSco = currentBSS.ies[pos + 3] & 0x03U;
+                    apHtStaW = (currentBSS.ies[pos + 3] & 0x04U) ? 1U : 0U;
+                } else if (eid == 191) ieMask |= (1U << 5);
+                else if (eid == 192 && elen >= 3) {
+                    ieMask |= (1U << 6);
+                    apVhtW = currentBSS.ies[pos + 2];
+                    apVhtSeg0 = currentBSS.ies[pos + 3];
+                }
+                pos += n;
+            }
+            char ieInfo[128] = {};
+            snprintf(ieInfo, sizeof(ieInfo),
+                     "mask=0x%x ht_sco=%u ht_w=%u vht_w=%u vht_seg0=%u ies_len=%zu",
+                     ieMask, apHtSco, apHtStaW, apVhtW, apVhtSeg0, ieLen);
+            setProperty("RADIO_CURRENT_IE_INFO", ieInfo);
         }
         setProperty("RADIO_RX_FRAMES", (uint64_t)_ieee80211->receivedFrameCount(), 32);
         return kIOReturnSuccess;
@@ -2841,7 +3003,7 @@ __attribute__((__noinline__)) SInt32 AirPortRTW::handleNativeRequest(
         if (request_number == APPLE80211_IOC_DRIVER_VERSION) {
             char label[sizeof(d->string)] = {};
             strlcpy(label, chip, sizeof(label));
-            strlcat(label, " (AirPortRTW 1.3.1)", sizeof(label));
+            strlcat(label, " (AirPortRTW 1.3.2)", sizeof(label));
             d->string_len = (uint16_t)strlcpy(d->string, label, sizeof(d->string));
         } else {
             d->string_len = (uint16_t)strlcpy(d->string, chip, sizeof(d->string));
@@ -3117,8 +3279,8 @@ __attribute__((__noinline__)) IOReturn AirPortRTW::handleRequestCHANNELS_INFO(bo
             d->chan_num[i] = (uint8_t)ch;
             d->passive[i] = channels[i].passive ? 1 : 0;
             d->radar_dfs[i] = channels[i].radar ? 1 : 0;
-            d->support_40Mhz[i] = (ch != 14) ? 1 : 0;
-            d->support_80Mhz[i] = (ch > 14) ? 1 : 0;
+            d->support_40Mhz[i] = channels[i].ht40 ? 1 : 0;
+            d->support_80Mhz[i] = channels[i].vht80 ? 1 : 0;
             d->chan_spec[i] = ch;
         }
         d->num_chan_specs = (uint16_t)count;
@@ -3137,33 +3299,65 @@ __attribute__((__noinline__)) IOReturn AirPortRTW::handleRequestHW_SUPPORTED_CHA
         auto *d = static_cast<apple80211_sup_channel_data *>(data);
         bzero(d, sizeof(*d)); d->version = APPLE80211_VERSION; d->num_channels = count;
         for (uint32_t i = 0; i < count; i++) {
+            const uint16_t ch = channels[i].number;
+            uint32_t flags = APPLE80211_C_FLAG_20MHZ |
+                (ch <= 14 ? APPLE80211_C_FLAG_2GHZ : APPLE80211_C_FLAG_5GHZ);
+            if (!channels[i].passive)
+                flags |= APPLE80211_C_FLAG_ACTIVE;
+            if (channels[i].radar)
+                flags |= APPLE80211_C_FLAG_DFS;
+            if (channels[i].ht40)
+                flags |= APPLE80211_C_FLAG_40MHZ;
+            if (channels[i].vht80)
+                flags |= APPLE80211_C_FLAG_80MHZ;
             d->supported_channels[i].version = APPLE80211_VERSION;
-            d->supported_channels[i].channel = channels[i].number;
-            d->supported_channels[i].flags = APPLE80211_C_FLAG_ACTIVE |
-                APPLE80211_C_FLAG_20MHZ |
-                (channels[i].number <= 14 ? APPLE80211_C_FLAG_2GHZ : APPLE80211_C_FLAG_5GHZ);
+            d->supported_channels[i].channel = ch;
+            d->supported_channels[i].flags = flags;
         }
         return kIOReturnSuccess;
     }
 
+IOReturn AirPortRTW::updateCountry(const char cc[2])
+{
+    if (!_ieee80211) return kIOReturnNotReady;
+    const char alpha[3] = {RTW88Regd::upperAscii(cc[0]), RTW88Regd::upperAscii(cc[1]), 0};
+    RTW88Regd::Stats stats{};
+    const IOReturn result = _ieee80211->applyCountryCode(alpha, &stats);
+    if (result != kIOReturnSuccess) return result;
+    bzero(_countryCode, sizeof(_countryCode));
+    memcpy(_countryCode, alpha, 2);
+    setProperty("REGD_ALPHA2", alpha);
+    setProperty("REGD_DOMAIN", RTW88Regd::domainName(RTW88Regd::domainForAlpha2(alpha)));
+    setProperty("REGD_CHANNELS_2G", (uint64_t)stats.total2g, 32);
+    setProperty("REGD_CHANNELS_5G", (uint64_t)stats.total5g, 32);
+    setProperty("REGD_DFS_COUNT", (uint64_t)stats.dfsCount, 32);
+    setProperty("REGD_ACTIVE_COUNT", (uint64_t)stats.activeCount, 32);
+    setProperty("REGD_PASSIVE_COUNT", (uint64_t)stats.passiveCount, 32);
+    return kIOReturnSuccess;
+}
+
 __attribute__((__noinline__)) IOReturn AirPortRTW::handleRequestCOUNTRY_CODE(bool isSet, void *data)
 {
-        auto *d = static_cast<apple80211_country_code_data *>(data);
-        if (isSet) {
-            if (d->version != APPLE80211_VERSION) return kIOReturnBadArgument;
-            /* Keep Apple's special x/X requests from replacing the usable code. */
-            if (d->cc[0] != 'x' && d->cc[0] != 'X') {
-                memcpy(_countryCode, d->cc, sizeof(_countryCode));
-                _countryCode[APPLE80211_MAX_CC_LEN - 1] = 0;
-                if (_netif) _netif->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED);
-            }
-            return kIOReturnSuccess;
-        }
-        bzero(d, sizeof(*d));
-        d->version = APPLE80211_VERSION;
-        memcpy(d->cc, _countryCode, sizeof(d->cc));
-        return kIOReturnSuccess;
+    if (!data) return kIOReturnBadArgument;
+    auto *d = static_cast<apple80211_country_code_data *>(data);
+    if (isSet) {
+        if (d->version != APPLE80211_VERSION) return kIOReturnBadArgument;
+        const char cc[2] = {(char)d->cc[0], (char)d->cc[1]};
+        // Apple uses X-prefixed placeholders before location is available.
+        if (RTW88Regd::upperAscii(cc[0]) == 'X') return kIOReturnSuccess;
+        if (!RTW88Regd::isAlpha2(cc)) return kIOReturnBadArgument;
+        if (RTW88Regd::upperAscii(cc[0]) == _countryCode[0] &&
+            RTW88Regd::upperAscii(cc[1]) == _countryCode[1]) return kIOReturnSuccess;
+        const IOReturn result = updateCountry(cc);
+        if (result == kIOReturnSuccess && _netif)
+            _netif->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED);
+        return result;
     }
+    bzero(d, sizeof(*d));
+    d->version = APPLE80211_VERSION;
+    memcpy(d->cc, _countryCode, sizeof(d->cc));
+    return kIOReturnSuccess;
+}
 
 bool AirPortRTW::ensureAWDLVirtualInterface()
 {
@@ -3378,6 +3572,12 @@ IOReturn AirPortRTW::handleASSOCIATE(struct apple80211_assoc_data *d,
         setProperty("WPA3_MENU_STATUS","pmk-only-transition-refused");
         return kIOReturnUnsupported; // Transition mode must not silently downgrade.
     }
+    const size_t rsnSize = (size_t)d->ad_rsn_ie[1] + 2;
+    if (rsnSize <= sizeof(d->ad_rsn_ie) &&
+        RTW88Enterprise::isOweRsn(d->ad_rsn_ie, rsnSize)) {
+        setProperty("STA_ASSOC_STATUS", "owe-detected-unsupported");
+        return kIOReturnUnsupported;
+    }
     const auto auth = RTW88Enterprise::auth(d->ad_auth_lower, d->ad_auth_upper,
                          d->ad_key.key_len, d->ad_rsn_ie, sizeof(d->ad_rsn_ie));
     if (auth == RTW88Enterprise::Auth::Invalid) return kIOReturnUnsupported;
@@ -3578,6 +3778,28 @@ IOReturn AirPortRTW::handleDISASSOCIATE()
     return _ieee80211->cmdDisconnect();
 }
 
+bool AirPortRTW::allowConnectedDirectedScan(uint32_t scanType, uint32_t ssidCount, const char *source)
+{
+    setProperty("CONNECTED_SCAN_LAST_TYPE", scanType, 32);
+    setProperty("CONNECTED_SCAN_LAST_SSIDS", ssidCount, 32);
+    if (source) setProperty("CONNECTED_SCAN_LAST_FROM", source);
+    if (ssidCount != 1) return false;
+    if (scanType != APPLE80211_SCAN_TYPE_ACTIVE &&
+        scanType != APPLE80211_SCAN_TYPE_NONE)
+        return false;
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    static constexpr uint64_t kConnectedDirectedCooldownNs = 3000000000ULL;
+    if (_lastConnectedDirectedScanNs &&
+        nowNs >= _lastConnectedDirectedScanNs &&
+        (nowNs - _lastConnectedDirectedScanNs) < kConnectedDirectedCooldownNs)
+        return false;
+    _lastConnectedDirectedScanNs = nowNs;
+    ++_connectedDirectedScans;
+    setProperty("CONNECTED_DIRECTED_SCANS", _connectedDirectedScans, 32);
+    return true;
+}
+
 IOReturn AirPortRTW::handleSCAN_REQ(void *data)
 {
     if (!data) return kIOReturnBadArgument;
@@ -3591,6 +3813,18 @@ IOReturn AirPortRTW::handleSCAN_REQ(void *data)
     RTW88StateResult st = {};
     if (_ieee80211->cmdGetState(&st) == kIOReturnSuccess &&
         st.state == RTW88_STATE_CONNECTED) {
+        if (d->ssid_len > 0 &&
+            allowConnectedDirectedScan(d->scan_type, 1U, "single")) {
+            _scanInProgress = true; _scanCursor = 0;
+            char oneSsid[1][33] = {};
+            uint8_t oneLen[1] = { (uint8_t)d->ssid_len };
+            memcpy(oneSsid[0], d->ssid, d->ssid_len);
+            IOLog("AirPortRTW: connected directed scan from=single type=%u ssid_len=%u\n",
+                  (unsigned)d->scan_type, (unsigned)d->ssid_len);
+            IOReturn ret = _ieee80211->cmdScanDirected(oneSsid, oneLen, 1);
+            if (ret == kIOReturnSuccess) return kIOReturnSuccess;
+            _scanInProgress = false;
+        }
         _scanCursor = 0;
         UInt32 result = 0;
         kprintf("AirPortRTW: SCAN_REQ connected cache-only completion\n");
@@ -3598,7 +3832,15 @@ IOReturn AirPortRTW::handleSCAN_REQ(void *data)
         return kIOReturnSuccess;
     }
     _scanInProgress = true; _scanCursor = 0;
-    IOReturn ret = _ieee80211->cmdScan();
+    IOReturn ret = kIOReturnSuccess;
+    if (d->ssid_len > 0) {
+        char oneSsid[1][33] = {};
+        uint8_t oneLen[1] = { (uint8_t)d->ssid_len };
+        memcpy(oneSsid[0], d->ssid, d->ssid_len);
+        ret = _ieee80211->cmdScanDirected(oneSsid, oneLen, 1);
+    } else {
+        ret = _ieee80211->cmdScan();
+    }
     if (ret) _scanInProgress = false;
     return ret;
 }
@@ -4337,6 +4579,7 @@ bool AirPortRTW::setLinkStatus(UInt32 status, const IONetworkMedium *activeMediu
     const bool ret = IO80211Controller::setLinkStatus(status, activeMedium, speed, data);
     const bool up = (status & kIONetworkLinkActive) != 0;
 
+    if (_linkUp != up) __atomic_add_fetch(&_watchdogLinkEpoch, 1U, __ATOMIC_RELAXED);
     if (_netif && (_linkUp != up || !(status & kIONetworkLinkNoNetworkChange))) {
         _linkUp = up;
         if (getCommandGate()) {
@@ -4419,6 +4662,30 @@ void AirPortRTW::postSTAJoinFailure()
     _netif->postMessage(APPLE80211_M_ASSOC_DONE);
 }
 
+void AirPortRTW::publishLinkAndCoexTelemetry()
+{
+    if (!_ieee80211) return;
+    const bool linked = _ieee80211->associatedVisible();
+    setProperty("CHAN_WIDTH_MHZ", linked ? (uint64_t)_ieee80211->channelWidthMHz() : 0ULL, 32);
+    setProperty("CHAN_CENTER_FREQ1_MHZ", linked ? (uint64_t)_ieee80211->chanCenterFreq1MHz() : 0ULL, 32);
+    setProperty("PEER_HT_SUPPORTED", linked && _ieee80211->peerHtSupported() ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("PEER_VHT_SUPPORTED", linked && _ieee80211->peerVhtSupported() ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("PEER_VHT_RX_MCS_MAP", linked ? (uint64_t)_ieee80211->peerVhtRxMcsMap() : 0ULL, 16);
+    struct rtw88_coex_snapshot cx = {};
+    _ieee80211->getCoexSnapshot(&cx);
+    setProperty("COEX_EFUSE_ENABLED", cx.efuse_enabled ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("COEX_BT_DISABLED", cx.bt_disabled ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("COEX_BT_LINK", cx.bt_link_exist ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("COEX_BT_A2DP", cx.bt_a2dp_exist ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("COEX_BT_HFP", cx.bt_hfp_exist ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("COEX_BT_HID", cx.bt_hid_exist ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("COEX_BT_BLE", cx.bt_ble_exist ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("COEX_BT_INQ_PAGE", cx.bt_inq_page ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("COEX_WL_LPS", cx.wl_under_lps ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("COEX_WL_IPS", cx.wl_under_ips ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("COEX_MAINT_RUNS", (uint64_t)cx.maint_runs, 32);
+}
+
 void AirPortRTW::rtw88Event(RTW88Event ev, void *data)
 {
     if (__atomic_load_n(&_shutdown, __ATOMIC_ACQUIRE) || !_netif) return;
@@ -4435,12 +4702,14 @@ void AirPortRTW::rtw88Event(RTW88Event ev, void *data)
             setProperty("RADIO_SCAN_COMPLETED_GENERATION", (uint64_t)_ieee80211->scanGeneration(), 32);
             setProperty("RADIO_SCAN_ABORTED", result != 0);
         }
+        publishLinkAndCoexTelemetry();
         _netif->postMessage(APPLE80211_M_SCAN_DONE, &result, sizeof(result)); break;
     }
     case kRTW88EventAssocDone:
         setProperty("STA_ASSOC_DONE_EVENT", kOSBooleanTrue);
         setProperty("STA_ASSOC_DONE_RAW_STATE", (uint64_t)_ieee80211->rawState(), 32);
         setProperty("STA_ASSOC_DONE_VISIBLE", _ieee80211->associatedVisible() ? kOSBooleanTrue : kOSBooleanFalse);
+        publishLinkAndCoexTelemetry();
         _netif->postMessage(APPLE80211_M_ASSOC_DONE);
         break;
     case kRTW88EventDeauth:
@@ -4450,10 +4719,12 @@ void AirPortRTW::rtw88Event(RTW88Event ev, void *data)
         break;
     case kRTW88EventDisconnected:
         setProperty("STA_DISCONNECTED_EVENT", kOSBooleanTrue);
+        publishLinkAndCoexTelemetry();
         postSTALinkChanged(false, _ieee80211 ? _ieee80211->deauthReason() : 0);
         postSTAJoinFailure();
         break;
     case kRTW88EventHandshakeDone:
+        publishLinkAndCoexTelemetry();
         if (!_rsnHandshakeReported && _ieee80211 && _ieee80211->externalKeysReady()) {
             _rsnHandshakeReported = true;
             _netif->postMessage(APPLE80211_M_RSN_HANDSHAKE_DONE);

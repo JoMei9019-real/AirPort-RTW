@@ -45,6 +45,7 @@ methods += ''.join(method(c, sig) for sig in (
 
 pre = r'''
 #include "RTW88MgmtValidation.hpp"
+#include "RTW88ChanWidth.hpp"
 #include "RTW88Enterprise.hpp"
 #include "RTW88WPA3.hpp"
 #include "RTW88AssocWire.hpp"
@@ -93,9 +94,10 @@ struct Hw;struct Ops{int(*sta_add)(Hw*,Vif*,ieee80211_sta*)=nullptr;
  void*hw_scan=nullptr;};
 struct ieee80211_channel{unsigned hw_value=6,flags=0;};
 struct SupportedBand{ieee80211_channel*channels=nullptr;int n_channels=0;};
-struct Hw{Ops ops_;Ops*ops=&ops_;unsigned sta_data_size=0;struct Wiphy{SupportedBand*bands[2]={};}wiphy_;Wiphy*wiphy=&wiphy_;};
+struct Hw{struct{struct{ieee80211_channel*chan=nullptr;}chandef;}conf;Ops ops_;Ops*ops=&ops_;unsigned sta_data_size=0;struct Wiphy{SupportedBand*bands[2]={};}wiphy_;Wiphy*wiphy=&wiphy_;};
 /* Test fixture for Beta 2's association-completion coexistence hook.
  * Production implementation lives in the rtw88 compatibility layer. */
+void rtw88_restore_connected_hw(Hw*,Vif*,const uint8_t*){}
 unsigned coexJoinSuccessNotifications = 0;
 void rtw88_coex_join_end(Hw*, bool successful) {
  assert(successful);
@@ -125,6 +127,14 @@ struct RTW88IEEE80211{
  char _deferredSSID[33]={},_deferredPassword[64]={};uint8_t _deferredPMK[32]={},_deferredBSSID[6]={};
  RTW88AssocWire::StationAddress _deferredStationAddress;
  bool _saeMode=false,_enterprise=false,_externalSupplicant=false,_pmkProvided=false,_wpa2=true,_curBssTim=false;
+ bool _hiddenProbeAttempted=false;
+ unsigned directedScans=0;
+ IOReturn cmdScanDirected(const char(*)[33],const uint8_t*,uint32_t){++directedScans;return kIOReturnBusy;}
+ uint32_t _connCenterFreq1=0;
+ bool _peerHtSupported=false,_peerVhtSupported=false;
+ uint16_t _peerVhtRxMcsMap=0;
+ RTW88ChanWidth::Ops _assocOps{};
+ void setConnectedChandef(ieee80211_channel*){assert(false);}
  bool abortOK=true;unsigned _manualScanChannelCount=0,_authAttempts=0,_deauthReason=0,_assocAID=0,_connChanWidth=20,_scanGeneration=7;
  int _state=RTW88_STATE_IDLE,_scanReturnState=RTW88_STATE_IDLE,_rssi=-50;
  uint8_t _macAddr[6]={2,1,2,3,4,5},_pmk[32]={},_assocRsnIE[258]={};uint16_t _assocRsnIELen=0;

@@ -1,4 +1,4 @@
-# Roaming in AirPort-RTW 1.3.1
+# Roaming in AirPort-RTW 1.3.2
 
 Roaming means switching between access points on the same Wi-Fi network.
 For example, your laptop can move from one repeater to another as you walk
@@ -17,7 +17,10 @@ can authenticate another AP; disconnect, power-off and teardown erase it.
 Automatic roaming is enabled by default. The driver checks nearby access
 points and can switch when it finds a better compatible connection.
 
-- A strong 5 GHz connection is preferred.
+- At −65 dBm or stronger on 5 GHz, the driver skips periodic roaming
+  scans and declines 802.11v requests to move to 2.4 GHz. The access
+  point can still end a connection. Requests to move to another 5 GHz
+  access point remain eligible. Manual and directed scans still work.
 - 2.4 GHz can be used when 5 GHz is too weak or unavailable.
 - The target must use the same network name and compatible security.
 - Allowed DFS channels can be used after the required discovery and channel checks.
@@ -49,7 +52,7 @@ Open Terminal and run:
 ioreg -r -c AirPortRTW -l | grep DriverBuild
 ```
 
-For this release, the result should show `1.3.1`.
+The release should show `1.3.2`.
 
 ## Try roaming
 

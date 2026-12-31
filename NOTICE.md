@@ -4,6 +4,21 @@ AirPort-RTW is distributed under the GNU General Public License, version 2
 (`LICENSE`). This file records the license notices that the GPL requires to
 travel with the source.
 
+## PCIe and timer fixes
+
+On 2026-12-30 AirPort-RTW 1.3.2 adapted ideas from
+[kodeaqua's PCIe helpers](https://github.com/kodeaqua/AirPort-RTW/commit/6a3297069974b1ecdaf8264bfc6ae53210a67199)
+and [timer cancellation fix](https://github.com/kodeaqua/AirPort-RTW/commit/0ba36312c6191e3b1fdd6091df2d19e5a2f08a0f).
+This implementation validates the rtw88 capability and blocks timer rearming
+while the public-KPI wrapper drains pending callbacks.
+
+## Watchdog diagnostics
+
+On 2026-12-30 AirPort-RTW adapted the monitor from
+[aezrie/AirPort-RTW, commit 2740865](https://github.com/aezrie/AirPort-RTW/commit/274086527cb82926f75c5a00df65e6277f1f1249)
+under GPL-2.0 OR BSD-3-Clause. This version removes radio recovery,
+adds opt-in controls and counts diagnostic episodes per association.
+
 ## Derived source
 
 AirPort-RTW is a derived work of GPL-2.0 licensed source:
@@ -16,6 +31,11 @@ AirPort-RTW is a derived work of GPL-2.0 licensed source:
 The DMA bounce-buffer pool, physical address index and host tests are adapted
 from khhv4allmylife's AirPort-RTW commit
 `5902ba3735a2b824d1b2ef162bea768ac59006cf`.
+
+Version 1.3.2 adapts the HP 14s patches and tests by AbyanDimas
+from AirPort-RTW commit `fb72eaf6f39566c9af55cd6915d1bc8bcfd9291a`.
+These include roaming, channel policy and width, directed scans, WPA2
+compatibility, transmit queue tuning, noise and coexistence telemetry.
 
 Individual source files keep their SPDX license identifiers and copyright
 notices. Files changed for AirPort-RTW carry a "Modified by X1REN41L" line with

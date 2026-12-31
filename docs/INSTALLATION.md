@@ -7,7 +7,8 @@ interface. The driver does not replace your complete EFI configuration.
 
 1. Check your Wi-Fi card's PCI device ID against the table in the README.
    A matching Realtek brand name alone is not enough.
-2. Download the prebuilt `AirPortRTW.kext` from the intended release. GitHub's
+2. Download and extract [AirPortRTW-1.3.2.zip](https://github.com/JoMei9019-real/AirPort-RTW/releases/download/v1.3.2/AirPortRTW-1.3.2.zip).
+   Keep the optional `rtw-watchdog` program and `BOOT-ARGS.txt` outside the EFI. GitHub's
    **Source code** archives are for developers and do not contain a ready-to-use build.
 3. Back up your working EFI and keep a bootable recovery copy.
 4. Find the EFI partition used by OpenCore. Your kexts belong in
@@ -63,13 +64,13 @@ configuration. Recheck compatibility when updating macOS itself.
 
 ## Verify the installation
 
-After rebooting, run:
+After rebooting, run this command in Terminal.
 
 ```sh
 ioreg -r -c AirPortRTW -l | grep DriverBuild
 ```
 
-The loaded driver should report `1.3.1`. If there is no result, first check
+The loaded driver should report `1.3.2`. If there is no result, first check
 the PCI ID, enabled OpenCore entry, duplicate drivers and required Apple Wi-Fi
 components. Then test Wi-Fi toggling, WPA2/WPA3 connections as available, Internet access,
 and sleep/wake. A successful boot alone is not a complete compatibility test.

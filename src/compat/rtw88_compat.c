@@ -154,6 +154,8 @@ static struct delayed_work g_coex_maintenance_work;
 static bool g_coex_maintenance_initialized = false;
 static bool g_coex_maintenance_enabled = false;
 static volatile uint32_t g_coex_maintenance_runs = 0;
+static IOSimpleLock *g_coex_snap_lock = NULL;
+static struct rtw88_coex_snapshot g_coex_snapshot = {0};
 static void rtw88_coex_maintenance_worker(struct work_struct *work);
 
 
@@ -162,6 +164,8 @@ static void rtw88_coex_maintenance_worker(struct work_struct *work);
 /* ------------------------------------------------------------------ */
 
 /* One state lock also serializes transfers/cancellation across queues. */
+static int rtw88_mod_timer_locked(struct timer_list *timer, unsigned long expires);
+static int rtw88_del_timer_locked(struct timer_list *timer);
 static IOLock *work_state_lock;
 struct workqueue_struct *system_wq      = NULL;
 struct workqueue_struct *system_long_wq = NULL;
@@ -297,8 +301,8 @@ bool queue_delayed_work(struct workqueue_struct *wq,
     }
     work->wq = wq;
     work->pending = 2;
-    mod_timer(&dwork->timer, jiffies + delay);
-    if (!dwork->timer.call) work->pending = 0;
+    if (rtw88_mod_timer_locked(&dwork->timer, jiffies + delay) < 0)
+        work->pending = 0;
     bool queued = work->pending != 0;
     IOLockUnlock(work_state_lock);
     return queued;
@@ -364,7 +368,7 @@ bool cancel_delayed_work(struct delayed_work *dwork)
     if (!dwork || !work_state_lock) return false;
     IOLockLock(work_state_lock);
     bool pending = remove_pending_work(&dwork->work);
-    del_timer(&dwork->timer);
+    rtw88_del_timer_locked(&dwork->timer);
     IOLockUnlock(work_state_lock);
     return pending;
 }
@@ -391,11 +395,8 @@ static void timer_call_fn(thread_call_param_t p0, thread_call_param_t p1)
 {
     struct timer_list *timer = (struct timer_list *)p0;
     (void)p1;
-    /* Only fire if still marked active (del_timer may have raced) */
-    if (timer->active) {
-        timer->active = 0;
-        if (timer->function) timer->function(timer);
-    }
+    if (__atomic_exchange_n(&timer->active, 0, __ATOMIC_ACQ_REL) && timer->function)
+        timer->function(timer);
 }
 
 void timer_setup(struct timer_list *timer,
@@ -405,18 +406,18 @@ void timer_setup(struct timer_list *timer,
     timer->function = func;
     timer->expires  = 0;
     timer->active   = 0;
+    timer->canceling = false;
     timer->call = NULL;
 }
 
-int mod_timer(struct timer_list *timer, unsigned long expires)
+/* Use the workqueue lock for the handle lifetime. Delayed work callers
+ * already own it. A negative result means that no timer was submitted. */
+static int rtw88_mod_timer_locked(struct timer_list *timer, unsigned long expires)
 {
-    int was_active = timer->active;
-
+    if (timer->canceling) return -1;
     if (!timer->call)
-        timer->call = thread_call_allocate(timer_call_fn,
-                                            (thread_call_param_t)timer);
-
-    if (!timer->call) return was_active;
+        timer->call = thread_call_allocate(timer_call_fn, (thread_call_param_t)timer);
+    if (!timer->call) return -1;
 
     long delay_ms = (long)expires - (long)jiffies;
     if (delay_ms <= 0) delay_ms = 1;
@@ -424,28 +425,61 @@ int mod_timer(struct timer_list *timer, unsigned long expires)
     uint64_t deadline;
     clock_interval_to_deadline((uint32_t)delay_ms, kMillisecondScale, &deadline);
     timer->expires = expires;
-    timer->active  = 1;
+    int was_active = __atomic_exchange_n(&timer->active, 1, __ATOMIC_ACQ_REL);
     thread_call_enter_delayed(timer->call, deadline);
+    return was_active;
+}
+
+int mod_timer(struct timer_list *timer, unsigned long expires)
+{
+    if (!timer || !work_state_lock) return 0;
+    IOLockLock(work_state_lock);
+    int ret = rtw88_mod_timer_locked(timer, expires);
+    IOLockUnlock(work_state_lock);
+    return ret > 0;
+}
+
+static int rtw88_del_timer_locked(struct timer_list *timer)
+{
+    if (timer->canceling) return 0;
+    int was_active = __atomic_exchange_n(&timer->active, 0, __ATOMIC_ACQ_REL);
+    if (timer->call) thread_call_cancel(timer->call);
     return was_active;
 }
 
 int del_timer(struct timer_list *timer)
 {
-    int was_active = timer->active;
-    if (timer->call) thread_call_cancel(timer->call);
-    timer->active = 0;
-    return was_active;
+    if (!timer || !work_state_lock) return 0;
+    IOLockLock(work_state_lock);
+    int ret = rtw88_del_timer_locked(timer);
+    IOLockUnlock(work_state_lock);
+    return ret;
 }
 
 int del_timer_sync(struct timer_list *timer)
 {
-    timer->active = 0;
-    if (timer->call) {
-        thread_call_cancel_wait(timer->call);
-        thread_call_free(timer->call);
-        timer->call = NULL;
-    }
-    return 0;
+    if (!timer || !work_state_lock) return 0;
+    IOLockLock(work_state_lock);
+    while (timer->canceling)
+        IOLockSleep(work_state_lock, &timer->canceling, THREAD_UNINT);
+
+    /* Close admission before draining. An in-flight callback may call
+     * mod_timer() while we wait, even after consuming the active flag. */
+    timer->canceling = true;
+    int was_active = __atomic_exchange_n(&timer->active, 0, __ATOMIC_ACQ_REL);
+    thread_call_t call = timer->call;
+    IOLockUnlock(work_state_lock);
+
+    /* The public-KPI wrapper cancels and waits for pending and running
+     * callbacks in thread_call_free(). They may need work_state_lock. */
+    bool freed = !call || thread_call_free(call);
+
+    IOLockLock(work_state_lock);
+    if (freed) timer->call = NULL;
+    timer->canceling = false;
+    IOLockWakeup(work_state_lock, &timer->canceling, false);
+    IOLockUnlock(work_state_lock);
+    return was_active;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1140,6 +1174,10 @@ int rtw88_compat_init(void)
     }
 
     // The frontend starts this worker after probe and STA setup complete.
+    if (!g_coex_snap_lock)
+        g_coex_snap_lock = IOSimpleLockAlloc();
+    memset(&g_coex_snapshot, 0, sizeof(g_coex_snapshot));
+    g_coex_maintenance_runs = 0;
     INIT_DELAYED_WORK(&g_coex_maintenance_work, rtw88_coex_maintenance_worker);
     g_coex_maintenance_initialized = true;
     return 0;
@@ -1185,6 +1223,10 @@ void rtw88_compat_exit(void)
         IOSimpleLockFree(rtw88_log_lock);
         rtw88_log_lock = NULL;
     }
+    if (g_coex_snap_lock) {
+        IOSimpleLockFree(g_coex_snap_lock);
+        g_coex_snap_lock = NULL;
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1221,6 +1263,21 @@ static void rtw88_coex_maintenance_worker(struct work_struct *work)
                 rtw_coex_active_query_bt_info(rtwdev);
             }
             uint32_t n = ++g_coex_maintenance_runs;
+            if (g_coex_snap_lock) {
+                IOSimpleLockLock(g_coex_snap_lock);
+                g_coex_snapshot.efuse_enabled = rtwdev->efuse.btcoex;
+                g_coex_snapshot.bt_disabled   = rtwdev->coex.stat.bt_disabled;
+                g_coex_snapshot.bt_link_exist = rtwdev->coex.stat.bt_link_exist;
+                g_coex_snapshot.bt_a2dp_exist = rtwdev->coex.stat.bt_a2dp_exist;
+                g_coex_snapshot.bt_hfp_exist  = rtwdev->coex.stat.bt_hfp_exist;
+                g_coex_snapshot.bt_hid_exist  = rtwdev->coex.stat.bt_hid_exist;
+                g_coex_snapshot.bt_ble_exist  = rtwdev->coex.stat.bt_ble_exist;
+                g_coex_snapshot.bt_inq_page   = rtwdev->coex.stat.bt_inq_page;
+                g_coex_snapshot.wl_under_lps  = rtwdev->coex.stat.wl_under_lps;
+                g_coex_snapshot.wl_under_ips  = rtwdev->coex.stat.wl_under_ips;
+                g_coex_snapshot.maint_runs    = n;
+                IOSimpleLockUnlock(g_coex_snap_lock);
+            }
             if ((n % 15U) == 1U)
                 rtw88_candidate_log("rtw88: BT coex maintenance runs=%u\n", n);
         }
@@ -1228,6 +1285,18 @@ static void rtw88_coex_maintenance_worker(struct work_struct *work)
     }
     if (__atomic_load_n(&g_coex_maintenance_enabled, __ATOMIC_ACQUIRE))
         queue_delayed_work(system_wq, &g_coex_maintenance_work, 2 * HZ);
+}
+
+void rtw88_get_coex_snapshot(struct rtw88_coex_snapshot *out)
+{
+    if (!out) return;
+    if (g_coex_snap_lock) {
+        IOSimpleLockLock(g_coex_snap_lock);
+        *out = g_coex_snapshot;
+        IOSimpleLockUnlock(g_coex_snap_lock);
+    } else {
+        memset(out, 0, sizeof(*out));
+    }
 }
 
 uintptr_t rtw88_tx_thread_id(void) { return (uintptr_t)current_thread(); }

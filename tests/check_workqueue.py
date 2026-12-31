@@ -78,12 +78,12 @@ struct timer_list {
 unsigned long jiffies=0;
 bool timerAllocationFails=false;
 void timer_setup(timer_list *t,void(*fn)(timer_list*),unsigned){t->function=fn;}
-int mod_timer(timer_list *t,unsigned long deadline){
+int rtw88_mod_timer_locked(timer_list *t,unsigned long deadline){
  t->expires=deadline;t->active=!timerAllocationFails;
- t->call=timerAllocationFails?nullptr:t;return 0;
+ t->call=timerAllocationFails?nullptr:t;return timerAllocationFails?-1:0;
 }
-int del_timer(timer_list *t){bool old=t->active;t->active=false;return old;}
-int del_timer_sync(timer_list *t){int old=del_timer(t);t->call=nullptr;return old;}
+int rtw88_del_timer_locked(timer_list *t){bool old=t->active;t->active=false;return old;}
+int del_timer_sync(timer_list *t){int old=rtw88_del_timer_locked(t);t->call=nullptr;return old;}
 '''
 cases = r'''
 template<class Predicate> void await(Predicate predicate){

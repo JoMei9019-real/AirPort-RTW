@@ -58,14 +58,16 @@ struct RTW88IEEE80211{
  AirPortRTW*_parent,*_delegate;
  std::thread auth,scanner;
  bool _connectCancelled=false,_disconnectVoluntary=false,_associatedVisible=false,_powered=true,_manualScanAbort=false,_manualScanOnHomeChannel=false;
- bool _roamScanWorkerPending=false,_roamScanActive=false,_awdlReceiveMode=false;
+ bool _roamScanWorkerPending=false,_roamScanActive=false,_awdlReceiveMode=false,_awdlHopsDisabled=false;
  volatile int _state=0;int _scanReturnState=0;
  unsigned _manualScanChannelCount=0,_authAttempts=1,_scanGeneration=7,_bssCount=0,_lastScanCacheCount=0,_deauthReason=0,_awdlChannel=0;
  unsigned keyClears=0,staReleases=0,starts=0,stops=0;
  uint64_t _roamScanCompletedMs=0;unsigned _roamScanResult=0;
  Timer timer;Timer*_timer=&timer;void*_bssLock=nullptr;RTW88BSS*_bssList=nullptr;Hw*_hw=nullptr;void*_vif=nullptr;
  struct{uint8_t bssid[6]={};}_targetBSS;
- bool _deferredConnectPending=false,_deferredPMKValid=false,_deferredBSSIDValid=false,_deferredExternalSupplicant=false,_deferredSAE=false;
+ bool _deferredConnectPending=false,_deferredPMKValid=false,_deferredBSSIDValid=false,_deferredExternalSupplicant=false,_deferredSAE=false,_hiddenProbeAttempted=false;
+ unsigned _scanDirectSsidCount=0;
+ bool _scanDirectConnectedAllowed=false;
  char _deferredSSID[33]={},_deferredPassword[64]={};uint8_t _deferredPMK[32]={},_deferredBSSID[6]={};
  RTW88AssocWire::StationAddress _deferredStationAddress;
  RTW88IEEE80211(AirPortRTW&c):_parent(&c),_delegate(&c){c._ieee80211=this;}

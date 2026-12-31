@@ -96,7 +96,34 @@ int main() {
  assert(!RTW88Roaming::btmResponse(out,11,1,0,nullptr));
  RTW88Roaming::BtmRequest timed;timed.validity=255;timed.mode=4;timed.disassociationTimer=10;
  assert(RTW88Roaming::btmLifetimeMs(timed,100)==1024);
- puts("PASS: production BTM admission, accept/ACK/target binding, one-channel scan, security, deadlines, PM/manual/source cancellation and boot-disabled rejection");
+ // Strong 5 GHz rejects mode=7 Disassociation Imminent downgrade to 2.4 GHz (cached or uncached) without scanning.
+ {
+  auto sendImminent=[&](RTW88IEEE80211 &s,RTW88BSS &c,uint64_t now){
+   auto f=request(s,c,17,255,200);f[27]=7;f[28]=100;s.handleRoamingAction(f.data(),f.size(),now);
+  };
+  RTW88BSS c2g;memcpy(c2g.ies,ies,sizeof(ies));c2g.ies_len=sizeof(ies);
+  c2g.channel=6;c2g.freq=2437;c2g.rssi=-50;c2g.observedMs=300000;
+  RTW88IEEE80211 steer;init(steer,hw,c2g,300000);steer._targetBSS.channel=36;steer._rssi=-54;
+  sendImminent(steer,c2g,300000);steer.btmTick(300001);
+  assert(!steer._btmPhase&&!steer.joins&&!steer._btmScanned&&steer.submitted.back()[27]==7);
+  assert(!strcmp(steer._btmStage,"strong-5g-reject-2g"));
+  RTW88IEEE80211 uncached;init(uncached,hw,c2g,310000);uncached._targetBSS.channel=36;uncached._rssi=-54;c2g.observedMs=1;
+  sendImminent(uncached,c2g,310000);uncached.btmTick(310001);
+  assert(!uncached._btmPhase&&!uncached.joins&&!uncached._btmScanned&&uncached.submitted.back()[27]==7);
+  assert(!strcmp(uncached._btmStage,"strong-5g-reject-2g"));
+  // Strong 5 GHz still accepts 5 GHz -> 5 GHz imminent roaming.
+  RTW88BSS c5g;memcpy(c5g.ies,ies,sizeof(ies));c5g.ies_len=sizeof(ies);
+  c5g.channel=36;c5g.freq=5180;c5g.rssi=-45;c5g.observedMs=320000;
+  RTW88IEEE80211 roam5;init(roam5,hw,c5g,320000);roam5._targetBSS.channel=36;roam5._rssi=-54;
+  sendImminent(roam5,c5g,320000);roam5.btmTick(320001);
+  assert(roam5._btmPhase==2&&roam5.submitted.back()[27]==0);
+  // Weak 5 GHz (< -65 dBm) still accepts 5 GHz -> 2.4 GHz imminent fallback.
+  c2g.observedMs=330000;
+  RTW88IEEE80211 weak5;init(weak5,hw,c2g,330000);weak5._targetBSS.channel=36;weak5._rssi=-72;
+  sendImminent(weak5,c2g,330000);weak5.btmTick(330001);
+  assert(weak5._btmPhase==2&&weak5.submitted.back()[27]==0);
+ }
+ puts("PASS: production BTM admission, accept/ACK/target binding, one-channel scan, security, deadlines, PM/manual/source cancellation, strong-5GHz 2.4GHz reject and boot-disabled rejection");
 }
 '''
 controller=(root/'src/kext/AirPortRTW.cpp').read_text()

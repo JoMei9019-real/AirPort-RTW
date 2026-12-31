@@ -81,6 +81,7 @@ struct RTW88IEEE80211{
  RTW88IEEE80211(){wiphy.bands[1]=&band;}
  void roamTrace(const char*s,unsigned=0){stages.emplace_back(s);}
  void cancelRoamSwitch(){}void clearDeferredJoin(){}
+ bool _hiddenProbeAttempted=false;
  void cancelAuthentication(){worker=false;}
  bool abortActiveScan(bool){if(abortOK){_state=5;_manualScanChannelCount=0;_roamScanWorkerPending=false;}return abortOK;}
  void setConnectedChandef(ieee80211_channel*c){assert(_associatedVisible&&keys);hw.conf.chandef.chan=c;++restores;}

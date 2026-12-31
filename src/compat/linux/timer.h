@@ -12,6 +12,7 @@ struct timer_list {
     unsigned long  data;      /* legacy arg (unused in modern kernels) */
     thread_call_t  call;      /* XNU thread_call backing this timer */
     int            active;
+    bool           canceling; /* protected by work_state_lock during use */
 };
 
 #define from_timer(var, callback_timer, timer_fieldname) \
@@ -29,6 +30,7 @@ static inline void setup_timer(struct timer_list *timer,
 {
     timer->data     = data;
     timer->active   = 0;
+    timer->canceling = false;
     timer->call     = NULL;
     timer->function = (void (*)(struct timer_list *))func;
 }
@@ -39,7 +41,7 @@ int del_timer(struct timer_list *timer);
 
 static inline int timer_pending(const struct timer_list *timer)
 {
-    return timer->active;
+    return __atomic_load_n(&timer->active, __ATOMIC_ACQUIRE);
 }
 
 int timer_delete_sync(struct timer_list *);

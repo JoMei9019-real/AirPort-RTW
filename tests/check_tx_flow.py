@@ -139,13 +139,13 @@ int main(){
  // back the live limit even when setCapacity() claims success.
  a.noQueue=true;a.configureTxQueue();assert(!a.reportedCapacity&&!a.queue.sets);
  a.noQueue=false;a.queue.size=47;a.configureTxQueue();a.configureTxQueue();
- assert(a.queue.sets==1&&a.reportedCapacity==1024&&a.queue.size==47);
- a.queue.capacity=2048;a.configureTxQueue();assert(a.queue.sets==1&&a.reportedCapacity==2048);
+ assert(a.queue.sets==1&&a.reportedCapacity==2048&&a.queue.size==47);
+ a.queue.capacity=4096;a.configureTxQueue();assert(a.queue.sets==1&&a.reportedCapacity==4096);
  a.queue.capacity=256;a.queue.reject=true;a.configureTxQueue();
  assert(a._txCapacityFailures==1&&a.reportedCapacity==256);
  a.queue.reject=false;a.queue.clamp=true;a.configureTxQueue();
  assert(a._txCapacityFailures==2&&a.reportedCapacity==256);
- a.queue.clamp=false;a.configureTxQueue();assert(a.reportedCapacity==1024&&a.queue.size==47);
+ a.queue.clamp=false;a.configureTxQueue();assert(a.reportedCapacity==2048&&a.queue.size==47);
  a.queue.size=0;
  assert(a.outputStartBatched(a._netif,0)==kIOReturnNoResources&&a.pulls==0&&a._txGated);
  a._txStalled=true;a.resumeTxIfStalled();assert(a.queue.services==0&&a.netif.signals==0);
@@ -155,53 +155,53 @@ int main(){
  a.queue.size=128;assert(a.outputStartBatched(a._netif,0)==kIOReturnNoResources&&a.pulls==1);
  a.queue.size=65;a.kickGatedOutput();assert(a.netif.signals==1);
  a.queue.size=64;a.kickGatedOutput();assert(a.netif.signals==2);
- avail=95;assert(a.outputStartBatched(a._netif,0)==kIOReturnNoResources&&a.pulls==1);
- a._txStalled=true;avail=127;a.resumeTxIfStalled();assert(a._txStalled);
- avail=128;a._pmTransition=true;a.resumeTxIfStalled();assert(a._txStalled);
+ avail=31;assert(a.outputStartBatched(a._netif,0)==kIOReturnNoResources&&a.pulls==1);
+ a._txStalled=true;avail=63;a.resumeTxIfStalled();assert(a._txStalled);
+ avail=64;a._pmTransition=true;a.resumeTxIfStalled();assert(a._txStalled);
  a._pmTransition=false;a.manager.suspended=true;a.resumeTxIfStalled();assert(a._txStalled);
  a.manager.suspended=false;a.resumeTxIfStalled();assert(!a._txStalled);
  assert(a._txGated&&a.netif.signals==2); // drain existing queue first
- avail=159;a.resumeTxIfStalled();assert(a._txGated&&a.netif.signals==2);
- avail=160;a.resumeTxIfStalled();a.resumeTxIfStalled();
+ avail=95;a.resumeTxIfStalled();assert(a._txGated&&a.netif.signals==2);
+ avail=96;a.resumeTxIfStalled();a.resumeTxIfStalled();
  assert(!a._txGated&&a.netif.signals==3);
  // Every admitted pull must fit all four ACs without crossing the reserve.
  for(unsigned slots=0;slots<256;slots++){
    avail=slots;
    unsigned pulls=a.pulls,signals=a.netif.signals;
    auto rc=a.outputStartBatched(a._netif,0);
-   if(slots<160){
+   if(slots<96){
      assert(rc==kIOReturnNoResources&&a.pulls==pulls&&a._txGated);
      a.kickGatedOutput();assert(a.netif.signals==signals);
-     avail=160;a.kickGatedOutput();a.kickGatedOutput();
+     avail=96;a.kickGatedOutput();a.kickGatedOutput();
      assert(a.netif.signals==signals+1&&!a._txGated);
    }else{
      assert(rc==0&&a.pulls==pulls+1&&!a._txGated);
      for(unsigned pkt=0;pkt<4*kRTW88DataQueueDepth;++pkt){
        assert(a.outputPacket(&b,nullptr)==kIOReturnOutputSuccess);--avail;
      }
-     assert(avail>=96);
+     assert(avail>=32);
    }
  }
  assert(b.counters.events[RTW88Lifecycle::GateAWDLChecks]>=1&&b.counters.events[RTW88Lifecycle::QueueResumes]==2);
  current=&a;
  // A reclaim between the initial gate check and publication must not park ifnet.
- avail=159;recovered=160;afterRead=complete;
+ avail=95;recovered=96;afterRead=complete;
  assert(a.outputStartBatched(a._netif,0)==0&&!a._txGated&&!afterRead);
- for(unsigned before=0;before<96;++before)for(recovered=before;recovered<=255;++recovered){
+ for(unsigned before=0;before<32;++before)for(recovered=before;recovered<=255;++recovered){
    avail=before;afterRead=complete;
    unsigned n=b.submits, services=a.queue.services;
    auto result=a.outputPacket(&b,nullptr);
    assert(!afterRead);
-   if(recovered>=128){
+   if(recovered>=64){
      assert(result==kIOReturnOutputSuccess&&!a._txStalled&&b.submits==n+1);
      assert(a.queue.services==services);
    }else{
      assert(result==kIOReturnOutputStall&&a._txStalled&&b.submits==n);
-     avail=128;a.resumeTxIfStalled();a.resumeTxIfStalled();
+     avail=64;a.resumeTxIfStalled();a.resumeTxIfStalled();
      assert(!a._txStalled&&a.queue.services==services+1);
    }
  }
- assert(b.counters.events[RTW88Lifecycle::StallRecovered]==96*128);
+ assert(b.counters.events[RTW88Lifecycle::StallRecovered]==32*192);
  // Backend reports ENOSPC after the early check. Only the queue may retry it.
  unsigned n=b.submits,services=a.queue.services;b.rc=kIOReturnOutputStall;
  assert(a.outputPacket(&b,nullptr)==kIOReturnOutputStall);

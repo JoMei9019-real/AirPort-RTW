@@ -18,22 +18,25 @@ The build currently targets x86_64 and the Ventura-era IO80211FamilyLegacy ABI.
 The scripts and Makefile are authoritative for dependency revisions and compiler
 flags; do not substitute a different hardware-core revision without validation.
 
-The native build workflow additionally builds `ctl/roam-test.c` on macOS and
-uses the helper for build checks. The public release ZIP contains the kext
-and `BOOT-ARGS.txt`, without the helper. To build the helper yourself:
+## Package a release locally
+
+The release ZIP contains `AirPortRTW.kext`, `BOOT-ARGS.txt` and the optional
+`rtw-watchdog` command. Run the following after `make airport` on macOS.
 
 ```sh
-xcrun clang -Wall -Wextra -Werror -arch x86_64 -mmacosx-version-min=13.0 ctl/roam-test.c -framework IOKit -framework CoreFoundation -o build/out/rtw88-roam
+xcrun clang -Wall -Wextra -Werror -arch x86_64 -mmacosx-version-min=13.0 ctl/rtw-watchdog.c -framework IOKit -framework CoreFoundation -o build/out/rtw-watchdog
+codesign --force --sign - --timestamp=none build/out/rtw-watchdog
+codesign --verify --strict build/out/rtw-watchdog
+python3 scripts/package-release.py
 ```
 
-Host regression checks
-live in `tests/`; native CI also inspects the bundle and enforces compiled
-IOCTL stack budgets. Host mocks do not validate RF interoperability.
+The packaging script puts license notices inside the kext, verifies the
+archive and writes a separate SHA-256 file. The native workflow also builds
+`ctl/roam-test.c` for developer checks. That helper stays outside the ZIP.
 
-Preserve the SPDX/copyright notices and the acknowledgements in
+Host regression checks live in `tests/`. Native CI inspects the bundle and
+checks the compiled IOCTL stack budgets. Testing on a physical card is
+still necessary to evaluate wireless behavior.
+
+Preserve the SPDX and copyright notices and the acknowledgements in
 [NOTICE.md](../NOTICE.md) when redistributing source or builds.
-
-To assemble the minimal release ZIP after building, run
-`python3 scripts/package-release.py`. License notices are placed inside the
-kext bundle. The script checks the version, archive structure and boot-argument
-list, and writes a separate SHA-256 file.

@@ -28,7 +28,7 @@ multi = controller[controller.index('    case APPLE80211_IOC_SCAN_REQ_MULTIPLE:'
                                   controller.index('SInt32 AirPortRTW::handleNativeRequest(')):]
 multi = multi[:multi.index('\n    case ', 1)]
 # Run the real multi-scan switch arm too, not just a substring assertion.
-multi = 'IOReturn AirPortRTW::scanMultiple(bool isSet) { switch (1) {\n' + multi.replace(
+multi = 'IOReturn AirPortRTW::scanMultiple(bool isSet, void *data) { switch (1) {\n' + multi.replace(
     'case APPLE80211_IOC_SCAN_REQ_MULTIPLE:', 'case 1:') + '\n} return 99; }\n'
 noise_query = method(controller, 'case APPLE80211_IOC_NOISE:')
 noise_query = ('IOReturn AirPortRTW::getNoise(bool isSet, void *data) { switch (1) {\n' +
@@ -51,19 +51,23 @@ enum {kIOReturnSuccess=0,kIOReturnBadArgument=1,kIOReturnUnsupported=2};
 enum {RTW88_STATE_IDLE,RTW88_STATE_SCANNING,RTW88_STATE_AUTHENTICATING,
  RTW88_STATE_ASSOCIATING,RTW88_STATE_HANDSHAKING,RTW88_STATE_CONNECTED};
 constexpr unsigned APPLE80211_VERSION=1,APPLE80211_MAX_SSID_LEN=32,
- APPLE80211_MAX_CHANNELS=64,APPLE80211_M_SCAN_DONE=42,APPLE80211_UNIT_DBM=1;
+ APPLE80211_MAX_CHANNELS=64,APPLE80211_M_SCAN_DONE=42,APPLE80211_UNIT_DBM=1,
+ APPLE80211_SCAN_TYPE_NONE=0,APPLE80211_SCAN_TYPE_ACTIVE=1,APPLE80211_SCAN_TYPE_FAST=3;
 void IOLog(const char*,...){}void kprintf(const char*,...){}
 int authRetries=0;void thread_call_enter(void*){++authRetries;}
 struct RTW88StateResult{int state=RTW88_STATE_IDLE;};
-struct apple80211_scan_data{unsigned version=1,ssid_len=0,num_channels=0;};
+struct apple80211_scan_data{unsigned version=1,ssid_len=0,num_channels=0,scan_type=APPLE80211_SCAN_TYPE_NONE;uint8_t ssid[32]={};};
+struct apple80211_ssid_data{unsigned version=1,ssid_len=0;uint8_t ssid_bytes[32]={};};
+struct apple80211_scan_multiple_data{unsigned version=1,ap_mode=0,ssid_count=0,scan_type=APPLE80211_SCAN_TYPE_NONE;apple80211_ssid_data ssids[16]={};};
 struct apple80211_noise_data{
  unsigned version,num_radios,noise_unit;
  int noise[4],aggregate_noise,noise_ext[4],aggregate_noise_ext;
 };
 struct ScanBackend{
- int state=RTW88_STATE_IDLE,ret=0;unsigned scans=0;
+ int state=RTW88_STATE_IDLE,ret=0;unsigned scans=0,directedScans=0;
  int cmdGetState(RTW88StateResult *p){p->state=state;return 0;}
  int cmdScan(){++scans;return ret;}
+ int cmdScanDirected(const char(*)[33],const uint8_t*,uint32_t){++directedScans;return ret;}
  RTW88LinkNoise::Reading linkNoise(){return {-87,RTW88LinkNoise::Source::RxSNR};}
 };
 struct Netif{unsigned completions=0;
@@ -76,11 +80,15 @@ struct AirPortRTW{
  ScanBackend backend;ScanBackend *_ieee80211=&backend;
  Netif netif;Netif *_netif=&netif;
  bool _scanInProgress=false;unsigned _scanCursor=9;
+ bool allowConnectedResult=false;
+ bool allowConnectedDirectedScan(uint32_t t,uint32_t n,const char*){
+  return allowConnectedResult && n==1 && (t==APPLE80211_SCAN_TYPE_ACTIVE||t==APPLE80211_SCAN_TYPE_NONE);
+ }
  const char *noiseSource=nullptr;
  void setProperty(const char *name,const char *value){
   assert(!strcmp(name,"STA_LINK_NOISE_SOURCE"));noiseSource=value;
  }
- IOReturn handleSCAN_REQ(void*);IOReturn scanMultiple(bool);
+ IOReturn handleSCAN_REQ(void*);IOReturn scanMultiple(bool, void * = nullptr);
  IOReturn getNoise(bool,void *);
 };
 struct Hw;struct Ops{void(*cancel_hw_scan)(Hw*,void*);};struct Hw{Ops *ops;};
@@ -139,7 +147,7 @@ struct rtw_dev{
  bool mutex=false,need_rfk=true;unsigned long flags[1]={1};struct{int fix_rate=0;}dm_info;
 };
 using u8=uint8_t;
-enum {RTW_CHIP_TYPE_8821C=1,RX_DESC_ENC_AES=4,RTW_RX_DESC_W0_ENC_TYPE=15};
+enum {RTW_CHIP_TYPE_8822B=0,RTW_CHIP_TYPE_8822C=1,RTW_CHIP_TYPE_8821C=3,RX_DESC_ENC_AES=4,RTW_RX_DESC_W0_ENC_TYPE=15};
 struct rtw_rx_desc{uint32_t w0=0;};
 struct rtw_rx_pkt_stat{
  bool is_c2h=false,phy_status=true,crc_err=false,icv_err=false,decrypted=false;
@@ -196,7 +204,11 @@ int main(){
   stat.phy_status=false;assert(captured()==0);stat.phy_status=true;
   stat.crc_err=true;assert(captured()==0);stat.crc_err=false;
   stat.icv_err=true;assert(captured()==0);stat.icv_err=false;
-  dev.chip->id=0;assert(captured()==0);
+  dev.chip->id=RTW_CHIP_TYPE_8822C;phy[24]=60;phy[25]=70;assert(captured()==65);
+  phy[25]=0xff;assert(captured()==60);phy[24]=0xff;phy[25]=54;assert(captured()==54);
+  phy[24]=60;phy[25]=70;stat.drv_info_sz=25;assert(captured()==60);stat.drv_info_sz=32;
+  dev.chip->id=RTW_CHIP_TYPE_8822B;phy[24]=40;phy[25]=50;assert(captured()==45);
+  dev.chip->id=99;assert(captured()==0);
  }
  apple80211_scan_data request;
  for(bool multiple:{false,true}){
@@ -213,9 +225,28 @@ int main(){
   assert(call()==0&&c.backend.scans==1); // Coalesced, no second hardware scan.
   c._scanInProgress=false;c.backend.ret=19;
   assert(call()==19&&!c._scanInProgress&&c.backend.scans==2);
-  c.backend.state=RTW88_STATE_CONNECTED;c._scanCursor=9;
+  c.backend.state=RTW88_STATE_CONNECTED;c._scanCursor=9;c.backend.ret=0;
   assert(call()==0&&!c._scanInProgress&&c.backend.scans==2);
   assert(c.netif.completions==1&&c._scanCursor==0);
+  // Connected single-SSID ACTIVE directed scan runs cmdScanDirected; busy falls back to cache.
+  if(!multiple){
+   apple80211_scan_data hidden;hidden.ssid_len=6;hidden.scan_type=APPLE80211_SCAN_TYPE_ACTIVE;memcpy(hidden.ssid,"hidden",6);
+   c.allowConnectedResult=false;
+   assert(c.handleSCAN_REQ(&hidden)==0&&!c._scanInProgress&&c.backend.directedScans==0&&c.netif.completions==2);
+   c.allowConnectedResult=true;hidden.scan_type=APPLE80211_SCAN_TYPE_FAST;
+   assert(c.handleSCAN_REQ(&hidden)==0&&!c._scanInProgress&&c.backend.directedScans==0&&c.netif.completions==3);
+   hidden.scan_type=APPLE80211_SCAN_TYPE_ACTIVE;
+   assert(c.handleSCAN_REQ(&hidden)==0&&c._scanInProgress&&c.backend.directedScans==1);
+   c._scanInProgress=false;c.backend.ret=19;
+   assert(c.handleSCAN_REQ(&hidden)==0&&!c._scanInProgress&&c.backend.directedScans==2&&c.netif.completions==4);
+  }else{
+   apple80211_scan_multiple_data hidden;hidden.ssid_count=1;hidden.scan_type=APPLE80211_SCAN_TYPE_ACTIVE;
+   hidden.ssids[0].ssid_len=6;memcpy(hidden.ssids[0].ssid_bytes,"hidden",6);
+   c.allowConnectedResult=true;
+   assert(c.scanMultiple(true,&hidden)==0&&c._scanInProgress&&c.backend.directedScans==1);
+   c._scanInProgress=false;hidden.ssid_count=2;hidden.ssids[1].ssid_len=5;memcpy(hidden.ssids[1].ssid_bytes,"other",5);
+   assert(c.scanMultiple(true,&hidden)==0&&!c._scanInProgress&&c.backend.directedScans==1&&c.netif.completions==2);
+  }
  }
  RTW88IEEE80211 t;
  t._state=RTW88_STATE_SCANNING;t.onTimer();assert(t.completions==1);

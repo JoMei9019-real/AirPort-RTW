@@ -44,7 +44,9 @@ pre=pre.replace('void roamTrace(const char*,uint32_t=0){}',r'''
  void copyRoamDiagnostics(char*,uint32_t,uint64_t)const;
  IOReturn refreshRoamNeighbors(uint64_t);IOReturn scanRoamTarget(const uint8_t*,uint64_t);
  IOReturn startRoamScan(uint16_t,uint64_t);IOReturn discoverRoamAPs(uint64_t);IOReturn selectRoamTarget(uint64_t);
- IOReturn cmdScan(uint16_t=0);void runManualScan();
+ IOReturn cmdScan(uint16_t=0);IOReturn startScanInternal(uint16_t,const char(*)[33],const uint8_t*,uint32_t);void runManualScan();
+ char _scanDirectSsids[16][33]={};uint8_t _scanDirectSsidLens[16]={};uint32_t _scanDirectSsidCount=0;
+ bool _scanDirectConnectedAllowed=false;
  void autoRoamTick(uint64_t);
  void pauseAutoRoaming(uint64_t now){cancelBTM("manual-command");_autoScanPending=false;_autoNextMs=now+60000;}
  int _rssi=-45;uint32_t _scanGeneration=0,_lastScanCacheCount=0,_lastScanChannelCount=0;
@@ -70,7 +72,7 @@ methods=ns['methods']+''.join(method(x) for x in (
  'IOReturn RTW88IEEE80211::startRoamScan(', 'IOReturn RTW88IEEE80211::discoverRoamAPs(',
  'IOReturn RTW88IEEE80211::selectRoamTarget(',
  'void RTW88IEEE80211::autoRoamTick(',
- 'IOReturn RTW88IEEE80211::cmdScan(', 'void RTW88IEEE80211::runManualScan(',
+ 'IOReturn RTW88IEEE80211::cmdScan(', 'IOReturn RTW88IEEE80211::startScanInternal(', 'void RTW88IEEE80211::runManualScan(',
  'void RTW88IEEE80211::copyRoamDiagnostics('))
 cases=r'''
 int main() {
@@ -155,6 +157,18 @@ int main() {
  assert(!beaconProof(0x4080,0,0x11,116,5580,true,ap,ap));
  b.copyRoamDiagnostics(out,sizeof(out),50010);assert(strstr(out,"ap[0]=")&&strstr(out,"recommended_bssid="));
  free(b._scanRequest);
+ // The 5 GHz guard includes -65 dBm. Weak 5 GHz and healthy 2.4 GHz still scan.
+ {
+  RTW88IEEE80211 guard;guard._hw=&hw;guard._targetBSS.channel=36;
+  memcpy(guard._targetBSS.ies,ies,sizeof(ies));guard._targetBSS.ies_len=sizeof(ies);guard._roamingCapsValid=true;
+  guard._autoRoamEnabled=guard._roamingAssistEnabled=true;guard._autoNextMs=100000;
+  guard._rssi=-65;guard.autoRoamTick(100000);
+  assert(!guard._autoScans && !guard._autoScanPending && guard._autoNextMs==160000);
+  assert(!strcmp(guard._autoStage,"signal-strong-skip-scan"));
+  guard._rssi=-66;guard.autoRoamTick(160000);
+  assert(guard._autoScans==1 && guard._autoScanPending);
+  guard.runManualScan();free(guard._scanRequest);
+ }
  // Production automatic scheduler: no scan during warmup/cooldown, bounded
  // discovery, stronger 5 GHz selection, manual precedence and PM cancellation.
  RTW88IEEE80211 a;RTW88BSS near=candidate;near.next=nullptr;
